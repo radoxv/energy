@@ -10,6 +10,8 @@ module carbon
 import base.clock
 import base.errors
 import energy
+import kernels
+import kernels.stats
 import kernels.units
 import math
 
@@ -234,7 +236,19 @@ pub fn (i Intensity) is_fresh(as_of clock.Timestamp) !bool {
 	if !i.is_valid() || !as_of.is_valid() {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid intensity or as_of timestamp')
 	}
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if i.observed_at.unix_seconds() > as_of.unix_seconds()
+		|| (i.observed_at.unix_seconds() == as_of.unix_seconds()
+			&& i.observed_at.nanoseconds() > as_of.nanoseconds()) {
+		return errors.new_literal(err_future_timestamp, .invalid_input, 'intensity observed_at is in the future relative to as_of')
+	}
+	mut sec_diff := u64(as_of.unix_seconds()) - u64(i.observed_at.unix_seconds())
+	mut nsec_diff := i64(as_of.nanoseconds()) - i64(i.observed_at.nanoseconds())
+	if nsec_diff < 0 {
+		sec_diff -= u64(1)
+		nsec_diff += 1_000_000_000
+	}
+	return sec_diff < u64(i.max_age_sec)
+		|| (sec_diff == u64(i.max_age_sec) && nsec_diff == 0)
 }
 
 // OperationalEmissions holds calculated operational emissions (gCO2e) and uncertainty bounds.
@@ -251,11 +265,19 @@ pub:
 
 // to_grams_quantity converts operational emissions to a kernels.units.Quantity in grams.
 pub fn (o OperationalEmissions) to_grams_quantity() !units.Quantity {
+	if o.method == .unset || o.region_tag.is_empty() || !math.is_finite(o.gco2e)
+		|| o.gco2e < 0.0 {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized operational emissions')
+	}
 	return units.new_quantity(o.gco2e, units.unit_gram())
 }
 
 // to_kilograms_quantity converts operational emissions to a kernels.units.Quantity in kilograms.
 pub fn (o OperationalEmissions) to_kilograms_quantity() !units.Quantity {
+	if o.method == .unset || o.region_tag.is_empty() || !math.is_finite(o.gco2e)
+		|| o.gco2e < 0.0 {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized operational emissions')
+	}
 	return units.new_quantity(o.gco2e / 1000.0, units.unit_kilogram())
 }
 
@@ -384,33 +406,145 @@ pub:
 
 // compute_operational calculates operational emissions E(kWh) * I(gCO2e/kWh) with freshness check.
 pub fn compute_operational(usage energy.Energy, intensity Intensity, as_of clock.Timestamp, policy FreshnessPolicy) !OperationalEmissions {
-	_ = usage
-	_ = intensity
-	_ = as_of
-	_ = policy
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !usage.is_valid() || !intensity.is_valid() || !as_of.is_valid() || policy == .unset {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid operational emissions input')
+	}
+	fresh := intensity.is_fresh(as_of)!
+	if policy == .require_fresh && !fresh {
+		return errors.new_literal(err_stale_intensity, .unavailable, 'carbon intensity is stale')
+	}
+	e_kwh := usage.kwh()
+	gco2e := e_kwh * intensity.gco2e_per_kwh
+	half_band := gco2e * intensity.uncertainty_rel
+	lower := if gco2e > half_band { gco2e - half_band } else { 0.0 }
+	upper := gco2e + half_band
+	if !math.is_finite(e_kwh) || !math.is_finite(gco2e) || !math.is_finite(half_band)
+		|| !math.is_finite(lower) || !math.is_finite(upper) {
+		return errors.new_literal(err_overflow, .limit_exceeded, 'operational emissions overflow')
+	}
+	return OperationalEmissions{
+		energy_kwh:              e_kwh
+		intensity_gco2e_per_kwh: intensity.gco2e_per_kwh
+		gco2e:                   gco2e
+		lower_gco2e:             lower
+		upper_gco2e:             upper
+		method:                  intensity.method
+		region_tag:              intensity.region_tag()
+	}
 }
 
 // compute_embodied calculates allocated embodied emissions M from spec.
 pub fn compute_embodied(spec EmbodiedSpec) !EmbodiedAllocation {
 	spec.validate()!
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	mut time_ratio := 0.0
+	mut rs := 0.0
+	mut m := 0.0
+	match spec.method {
+		.unset {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'allocation method must be set')
+		}
+		.time_share {
+			time_ratio = spec.active_duration_sec / spec.expected_lifespan_sec
+			rs = 1.0
+			m = spec.total_embodied_gco2e * time_ratio
+		}
+		.resource_share {
+			time_ratio = 0.0
+			rs = spec.reserved_resource_share
+			m = spec.total_embodied_gco2e * rs
+		}
+		.time_and_resource_share {
+			time_ratio = spec.active_duration_sec / spec.expected_lifespan_sec
+			rs = spec.reserved_resource_share
+			m = spec.total_embodied_gco2e * time_ratio * rs
+		}
+	}
+	if !math.is_finite(time_ratio) || !math.is_finite(rs) || !math.is_finite(m) {
+		return errors.new_literal(err_overflow, .limit_exceeded, 'embodied allocation overflow')
+	}
+	tag := energy.new_tag(spec.assumptions_tag)!
+	return EmbodiedAllocation{
+		gco2e:           m
+		time_ratio:      time_ratio
+		resource_share:  rs
+		method:          spec.method
+		assumptions_tag: tag
+	}
 }
 
 // compute_sci computes the GSF Software Carbon Intensity report ((E * I) + M) / R.
 // embodied == none sets has_embodied = false and M = 0; otherwise spec is validated and included.
 pub fn compute_sci(usage energy.Energy, intensity Intensity, embodied ?EmbodiedSpec, as_of clock.Timestamp, cfg SciConfig) !SciReport {
 	cfg.validate()!
-	_ = usage
-	_ = intensity
-	_ = embodied
-	_ = as_of
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	op := compute_operational(usage, intensity, as_of, cfg.freshness_policy)!
+	mut has_emb := false
+	mut emb := EmbodiedAllocation{}
+	if spec := embodied {
+		emb = compute_embodied(spec)!
+		has_emb = true
+	}
+	emb_val := if has_emb { emb.gco2e } else { 0.0 }
+	total := op.gco2e + emb_val
+	lower_total := op.lower_gco2e + emb_val
+	upper_total := op.upper_gco2e + emb_val
+	sci := total / cfg.functional_unit_count
+	sci_lower := lower_total / cfg.functional_unit_count
+	sci_upper := upper_total / cfg.functional_unit_count
+	if !math.is_finite(total) || !math.is_finite(lower_total) || !math.is_finite(upper_total)
+		|| !math.is_finite(sci) || !math.is_finite(sci_lower) || !math.is_finite(sci_upper) {
+		return errors.new_literal(err_overflow, .limit_exceeded, 'sci calculation overflow')
+	}
+	fu_tag := energy.new_tag(cfg.functional_unit_label)!
+	return SciReport{
+		operational:              op
+		embodied:                 emb
+		has_embodied:             has_emb
+		total_gco2e:              total
+		sci_gco2e_per_unit:       sci
+		sci_lower_gco2e_per_unit: sci_lower
+		sci_upper_gco2e_per_unit: sci_upper
+		functional_unit_count:    cfg.functional_unit_count
+		functional_unit_tag:      fu_tag
+		is_audited_ghg_inventory: false
+	}
 }
 
 // aggregate_intensities computes streaming mean/min/max/std_dev over same-region,
 // same-method Intensity samples via kernels.stats.Moments.
 pub fn aggregate_intensities(samples []Intensity) !IntensityStats {
-	_ = samples
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if samples.len == 0 {
+		return errors.new_literal(err_empty_samples, .invalid_input, 'samples must not be empty')
+	}
+	if !samples[0].is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid intensity sample')
+	}
+	ref_reg := samples[0].region_tag()
+	ref_boundary := samples[0].boundary_kind
+	ref_method := samples[0].method
+	mut mom := stats.new_moments(kernels.NanPolicy.reject)!
+	for s in samples {
+		if !s.is_valid() {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'invalid intensity sample')
+		}
+		if !s.region_tag().equals(ref_reg) || s.boundary_kind != ref_boundary {
+			return errors.new_literal(err_region_mismatch, .invalid_input, 'intensity sample region mismatch')
+		}
+		if s.method != ref_method {
+			return errors.new_literal(err_method_mismatch, .invalid_input, 'intensity sample method mismatch')
+		}
+		mom.add(s.gco2e_per_kwh)!
+	}
+	mean_v := mom.mean()!
+	min_v := mom.min()!
+	max_v := mom.max()!
+	sd_v := if mom.count() >= 2 { mom.std_dev(1)! } else { 0.0 }
+	return IntensityStats{
+		count:                 mom.count()
+		mean_gco2e_per_kwh:    mean_v
+		min_gco2e_per_kwh:     min_v
+		max_gco2e_per_kwh:     max_v
+		std_dev_gco2e_per_kwh: sd_v
+		region_tag:            ref_reg
+		method:                ref_method
+	}
 }

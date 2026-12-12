@@ -388,7 +388,24 @@ mut:
 // new_budget constructs an EnergyBudget backed by a finite microjoule base.resources.Budget.
 pub fn new_budget(cfg BudgetConfig) !EnergyBudget {
 	cfg.validate()!
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	soft_uj := joules_to_uj_floor(cfg.limit.soft_joules)!
+	hard_uj := joules_to_uj_floor(cfg.limit.hard_joules)!
+	inner := resources.new_budget(resources.BudgetOptions{
+		limits:            resources.Limits{
+			soft: resources.finite_limit(soft_uj)
+			hard: resources.finite_limit(hard_uj)
+		}
+		max_active_leases: cfg.max_active_reservations
+	})!
+	return EnergyBudget{
+		id:                   energy.next_instance_id()
+		cfg:                  cfg
+		soft_uj:              soft_uj
+		hard_uj:              hard_uj
+		inner:                inner
+		period_start_mono_ns: cfg.initial_mono_ns
+		valid:                true
+	}
 }
 
 // is_valid reports whether b is an initialized EnergyBudget.
@@ -417,7 +434,11 @@ pub fn (mut b EnergyBudget) update_thermal(state ThermalState) ! {
 		return errors.new_literal(err_closed, .closed, 'energy budget is closed')
 	}
 	state.validate()!
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if state.clock_domain_id != b.cfg.clock_domain_id {
+		return errors.new_literal(err_clock_domain_mismatch, .invalid_input, 'thermal clock_domain_id mismatch')
+	}
+	b.thermal = state
+	b.has_thermal = true
 }
 
 // acquire checks context, thermal policy & freshness, quality floor, and quantized
@@ -429,12 +450,79 @@ pub fn (mut b EnergyBudget) acquire(ctx &bctx.Context, est Estimate, quality_sco
 	if b.closed {
 		return errors.new_literal(err_closed, .closed, 'energy budget is closed')
 	}
-	_ = ctx
-	_ = est
-	_ = quality_score
-	_ = quality_passed
-	_ = now_mono_ns
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if ctx == unsafe { nil } || !ctx.is_initialized() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized context')
+	}
+	ctx.check() or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code == bctx.err_canceled {
+			return errors.new_literal(err_canceled, .canceled, 'context canceled')
+		}
+		if code == bctx.err_deadline_exceeded {
+			return errors.new_literal(err_deadline_exceeded, .timeout, 'context deadline exceeded')
+		}
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized context')
+	}
+	if !est.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid energy estimate')
+	}
+	if !math.is_finite(quality_score) || quality_score < 0.0 || quality_score > 1.0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'quality_score must be finite and in [0, 1]')
+	}
+	if int(b.inner.active_leases()) >= b.cfg.max_active_reservations {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'max active reservations exceeded')
+	}
+	if b.cfg.quality_floor.policy == .enforce_floor {
+		if (b.cfg.quality_floor.require_pass && !quality_passed)
+			|| quality_score < b.cfg.quality_floor.min_score {
+			return errors.new_literal(err_quality_floor_violated, .conflict, 'quality floor violated')
+		}
+	}
+	if !b.has_thermal {
+		if b.cfg.thermal_policy != .ignore {
+			return errors.new_literal(err_thermal_rejected, .unavailable, 'missing thermal observation')
+		}
+		if b.cfg.thermal_freshness == .require_fresh {
+			return errors.new_literal(err_thermal_stale, .unavailable, 'missing thermal observation for freshness check')
+		}
+	} else {
+		if b.cfg.thermal_freshness == .require_fresh
+			&& !b.thermal.is_fresh(now_mono_ns, b.cfg.clock_domain_id, b.cfg.thermal_max_age_ns) {
+			return errors.new_literal(err_thermal_stale, .unavailable, 'thermal observation is stale')
+		}
+		if b.cfg.thermal_policy == .reject_critical
+			&& (b.thermal.level == .unset || b.thermal.level == .unknown || b.thermal.level == .critical) {
+			return errors.new_literal(err_thermal_rejected, .unavailable, 'thermal level rejected')
+		}
+		if b.cfg.thermal_policy == .reject_throttled_or_worse
+			&& (b.thermal.level == .unset || b.thermal.level == .unknown || b.thermal.level == .throttled || b.thermal.level == .critical) {
+			return errors.new_literal(err_thermal_rejected, .unavailable, 'thermal level rejected')
+		}
+	}
+	debit_j := if b.cfg.reservation_basis == .expected {
+		est.expected_joules
+	} else {
+		est.upper_bound_joules
+	}
+	debit_uj := joules_to_uj_ceil(debit_j)!
+	if debit_uj > b.hard_uj || b.inner.used() > b.hard_uj - debit_uj {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'energy hard limit exceeded')
+	}
+	lease := b.inner.acquire(debit_uj) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'energy hard limit exceeded')
+	}
+	b.reserved_est_uj = b.inner.used()
+	b.active_count = int(b.inner.active_leases())
+	return Reservation{
+		budget_id:   b.id
+		reserved_uj: debit_uj
+		reserved_j:  debit_j
+		model_id:    est.model_id
+		lease:       lease
+		active:      true
+	}
 }
 
 // settle releases res and posts caller-reported measured energy with explicit
@@ -444,12 +532,62 @@ pub fn (mut b EnergyBudget) settle(mut res Reservation, measured energy.Energy, 
 	if !b.valid {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized energy budget')
 	}
-	_ = res
-	_ = measured
-	_ = quality
-	_ = quality_score
-	_ = quality_passed
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !res.is_active() || res.budget_id != b.id || res.reserved_uj > b.inner.used()
+		|| b.inner.active_leases() == 0 {
+		return errors.new_literal(err_reservation_mismatch, .conflict, 'reservation inactive or belongs to another budget')
+	}
+	if !measured.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid measured energy')
+	}
+	if quality == .unset || quality == .unavailable {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'settlement measurement quality must be available')
+	}
+	if !math.is_finite(quality_score) || quality_score < 0.0 || quality_score > 1.0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'quality_score must be finite and in [0, 1]')
+	}
+	meas_j := measured.joules()
+	res_overshoot := if meas_j > res.reserved_j { meas_j - res.reserved_j } else { 0.0 }
+	next_measured := b.measured_j + meas_j
+	next_settled_est := b.settled_est_j + res.reserved_j
+	next_cum_overshoot := b.cumulative_overshoot_j + res_overshoot
+	if !math.is_finite(next_measured) || !math.is_finite(next_settled_est)
+		|| !math.is_finite(next_cum_overshoot) {
+		return errors.new_literal(err_overflow, .limit_exceeded, 'settlement ledger overflow')
+	}
+	period_hard_overshoot := if next_measured > b.cfg.limit.hard_joules {
+		next_measured - b.cfg.limit.hard_joules
+	} else {
+		0.0
+	}
+	soft_exceeded := next_measured > b.cfg.limit.soft_joules
+	hard_exceeded := next_measured > b.cfg.limit.hard_joules
+	q_met := if b.cfg.quality_floor.policy == .enforce_floor {
+		(!b.cfg.quality_floor.require_pass || quality_passed)
+			&& quality_score >= b.cfg.quality_floor.min_score
+	} else {
+		true
+	}
+	should_stop := hard_exceeded || !q_met
+
+	reserved_j := res.reserved_j
+	res.close()
+	b.reserved_est_uj = b.inner.used()
+	b.active_count = int(b.inner.active_leases())
+	b.settled_est_j = next_settled_est
+	b.measured_j = next_measured
+	b.cumulative_overshoot_j = next_cum_overshoot
+
+	return SettlementReport{
+		reserved_joules:              reserved_j
+		measured_joules:              meas_j
+		measurement_quality:          quality
+		reservation_overshoot_joules: res_overshoot
+		period_hard_overshoot_joules: period_hard_overshoot
+		soft_limit_exceeded:          soft_exceeded
+		hard_limit_exceeded:          hard_exceeded
+		quality_floor_met:            q_met
+		should_stop:                  should_stop
+	}
 }
 
 // release cancels an unused Reservation without recording any measured energy.
@@ -458,8 +596,13 @@ pub fn (mut b EnergyBudget) release(mut res Reservation) ! {
 	if !b.valid {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized energy budget')
 	}
-	_ = res
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !res.is_active() || res.budget_id != b.id || res.reserved_uj > b.inner.used()
+		|| b.inner.active_leases() == 0 {
+		return errors.new_literal(err_reservation_mismatch, .conflict, 'reservation inactive or belongs to another budget')
+	}
+	res.close()
+	b.reserved_est_uj = b.inner.used()
+	b.active_count = int(b.inner.active_leases())
 }
 
 // reset_period clears period counters and advances period_start_mono_ns only when
@@ -471,8 +614,16 @@ pub fn (mut b EnergyBudget) reset_period(now_mono_ns u64) ! {
 	if b.closed {
 		return errors.new_literal(err_closed, .closed, 'energy budget is closed')
 	}
-	_ = now_mono_ns
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if b.inner.active_leases() != 0 {
+		return errors.new_literal(err_active_reservations, .conflict, 'cannot reset period with active reservations')
+	}
+	if now_mono_ns < b.period_start_mono_ns {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'reset timestamp precedes current period start')
+	}
+	b.settled_est_j = 0.0
+	b.measured_j = 0.0
+	b.cumulative_overshoot_j = 0.0
+	b.period_start_mono_ns = now_mono_ns
 }
 
 // snapshot returns an immutable view separating estimated, measured, and overshoot ledgers,
@@ -481,13 +632,15 @@ pub fn (b &EnergyBudget) snapshot() !BudgetSnapshot {
 	if !b.valid {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized energy budget')
 	}
+	used_uj := b.inner.used()
+	active_n := int(b.inner.active_leases())
 	return BudgetSnapshot{
-		reserved_estimated_joules:     f64(b.reserved_est_uj) / microjoules_per_joule
-		reserved_estimated_uj:         b.reserved_est_uj
+		reserved_estimated_joules:     f64(used_uj) / microjoules_per_joule
+		reserved_estimated_uj:         used_uj
 		settled_estimated_joules:      b.settled_est_j
 		measured_joules:               b.measured_j
 		cumulative_overshoot_joules:   b.cumulative_overshoot_j
-		active_reservations:           b.active_count
+		active_reservations:           active_n
 		soft_limit_joules:             b.cfg.limit.soft_joules
 		hard_limit_joules:             b.cfg.limit.hard_joules
 		period_start_mono_ns:          b.period_start_mono_ns

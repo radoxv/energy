@@ -2,7 +2,7 @@
 
 - **V6 Surface:** `energy` (P2)
 - **Error Range:** `170000..170099`
-- **Runtime Imports:** `base.clock`, `base.errors`, `kernels.units`, `math`, `observe.meters`, `time`
+- **Runtime Imports:** `base.clock`, `base.errors`, `kernels.units`, `math`, `observe.meters`, `sync.stdatomic`, `time`
 - **DRIFT Contract:** [`.drift/contracts/energy-core.toml`](../../.drift/contracts/energy-core.toml) (12 cases)
 
 ## 1. Purpose & Honest Boundaries

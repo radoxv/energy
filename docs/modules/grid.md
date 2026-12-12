@@ -43,4 +43,4 @@ construction-bound `DispatchAuthority`.
 - **Operations:**
   - `plan_dispatch(ctx &bctx.Context, loads []&Load, storage StorageState, tariff &Tariff, forecast &GridForecast, constraints GridConstraints, as_of clock.Timestamp) !DispatchPlan`
   - `authorize_dispatch(auth &DispatchAuthority, plan &DispatchPlan, mut reg capabilities.CapabilityRegistry, tok capabilities.CapabilityToken, as_of clock.Timestamp) !DispatchPermit`
-  - `run_dispatch(auth &DispatchAuthority, plan &DispatchPlan, permit DispatchPermit, as_of clock.Timestamp) !DispatchReceipt`
+  - `run_dispatch(mut auth DispatchAuthority, plan &DispatchPlan, permit DispatchPermit, mut reg capabilities.CapabilityRegistry, as_of clock.Timestamp) !DispatchReceipt` (re-verifies live `right_exec` revocation, single-use plan consumption, and plan freshness)

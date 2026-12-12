@@ -284,7 +284,27 @@ mut:
 // new_controller constructs a validated PowerController binding authority identity and cloning required_scope.
 pub fn new_controller(cfg ControllerConfig) !PowerController {
 	cfg.validate()!
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	auth_id := if cfg.access_mode == .authorized_write {
+		u64(voidptr(cfg.authority))
+	} else {
+		u64(0)
+	}
+	scope := if cfg.required_scope == '' { '' } else { cfg.required_scope.clone() }
+	return PowerController{
+		domain:                  cfg.domain
+		mode:                    cfg.access_mode
+		authority_id:            auth_id
+		min_cap_watts:           cfg.min_cap_watts
+		max_cap_watts:           cfg.max_cap_watts
+		supported_governor_mask: cfg.supported_governor_mask
+		status_fn:               cfg.status_fn
+		apply_cap_fn:            cfg.apply_cap_fn
+		apply_freq_fn:           cfg.apply_freq_fn
+		user_data:               cfg.user_data
+		is_simulated_provider:   cfg.is_simulated_provider
+		required_scope:          scope
+		valid:                   true
+	}
 }
 
 // is_valid reports whether pc is a live initialized PowerController.
@@ -315,7 +335,48 @@ pub fn (pc &PowerController) status() !DeviceStatus {
 	if pc.closed {
 		return errors.new_literal(err_closed, .closed, 'power controller is closed')
 	}
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	st := pc.status_fn(pc.user_data) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_failed, .unavailable, 'power status provider failed')
+	}
+	if st.state == .unset {
+		return errors.new_literal(err_provider_failed, .unavailable, 'power status state must not be unset')
+	}
+	if st.has_cap {
+		st.current_cap.validate() or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_provider_failed, .unavailable, 'provider returned invalid current_cap')
+		}
+	}
+	if st.has_freq {
+		st.current_freq.validate() or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_provider_failed, .unavailable, 'provider returned invalid current_freq')
+		}
+	}
+	if st.has_thermal && st.thermal.quality == .unset {
+		return errors.new_literal(err_provider_failed, .unavailable, 'provider returned unset thermal quality')
+	}
+	if pc.is_simulated_provider && !st.is_simulated_provider {
+		return DeviceStatus{
+			...st
+			is_simulated_provider: true
+		}
+	}
+	return st
+}
+
+fn (pc &PowerController) check_write_auth(mut reg capabilities.CapabilityRegistry, tok capabilities.CapabilityToken) ! {
+	if pc.mode != .authorized_write {
+		return errors.new_literal(err_read_only, .unsupported, 'power controller is read-only')
+	}
+	if u64(voidptr(reg)) != pc.authority_id || !reg.is_valid() {
+		return errors.new_literal(err_unauthorized, .conflict, 'power write authority registry mismatch')
+	}
+	reg.check(tok, capabilities.right_write, pc.required_scope) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_unauthorized, .conflict, 'power write capability denied')
+	}
 }
 
 // apply_power_cap checks .authorized_write mode, bound authority identity, live
@@ -329,10 +390,46 @@ pub fn (mut pc PowerController) apply_power_cap(mut reg capabilities.CapabilityR
 	if pc.closed {
 		return errors.new_literal(err_closed, .closed, 'power controller is closed')
 	}
-	_ = reg
-	_ = tok
-	_ = cap
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	pc.check_write_auth(mut reg, tok)!
+	if pc.apply_cap_fn == unsafe { nil } {
+		return errors.new_literal(err_read_only, .unsupported, 'apply_cap_fn is not configured')
+	}
+	cap.validate()!
+	if !cap.domain.equals(pc.domain) {
+		return errors.new_literal(err_domain_mismatch, .invalid_input, 'power cap domain mismatch')
+	}
+	if cap.limit_watts < pc.min_cap_watts || cap.limit_watts > pc.max_cap_watts {
+		return errors.new_literal(err_out_of_hardware_bounds, .invalid_input, 'power cap limit_watts outside controller hardware bounds')
+	}
+	cur := pc.status()!
+	if !cur.has_cap {
+		return errors.new_literal(err_no_restore_state, .conflict, 'current status has no restorable power cap')
+	}
+	if !cur.current_cap.domain.equals(pc.domain) || cur.current_cap.limit_watts < pc.min_cap_watts
+		|| cur.current_cap.limit_watts > pc.max_cap_watts {
+		return errors.new_literal(err_provider_failed, .unavailable, 'current status power cap violates controller domain or bounds')
+	}
+	if !pc.has_restore_cap {
+		pc.restore_cap = cur.current_cap
+		pc.has_restore_cap = true
+	}
+	applied := pc.apply_cap_fn(cap, pc.user_data) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_failed, .unavailable, 'apply_power_cap provider failed')
+	}
+	applied.validate() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_failed, .unavailable, 'apply_power_cap provider returned invalid cap')
+	}
+	if !applied.domain.equals(pc.domain) || applied.limit_watts < pc.min_cap_watts
+		|| applied.limit_watts > pc.max_cap_watts {
+		return errors.new_literal(err_provider_failed, .unavailable, 'apply_power_cap provider returned out-of-bounds or mismatched cap')
+	}
+	return PowerCapReceipt{
+		previous_cap:      cur.current_cap
+		applied_cap:       applied
+		restore_available: true
+	}
 }
 
 // restore_power_cap re-verifies bound authority and live right_write before restoring
@@ -344,9 +441,29 @@ pub fn (mut pc PowerController) restore_power_cap(mut reg capabilities.Capabilit
 	if pc.closed {
 		return errors.new_literal(err_closed, .closed, 'power controller is closed')
 	}
-	_ = reg
-	_ = tok
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	pc.check_write_auth(mut reg, tok)!
+	if !pc.has_restore_cap {
+		return errors.new_literal(err_no_restore_state, .conflict, 'no stored power cap restore snapshot')
+	}
+	if pc.apply_cap_fn == unsafe { nil } {
+		return errors.new_literal(err_read_only, .unsupported, 'apply_cap_fn is not configured')
+	}
+	restored := pc.apply_cap_fn(pc.restore_cap, pc.user_data) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_failed, .unavailable, 'restore_power_cap provider failed')
+	}
+	restored.validate() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_failed, .unavailable, 'restore_power_cap provider returned invalid cap')
+	}
+	if !restored.domain.equals(pc.restore_cap.domain)
+		|| math.abs(restored.limit_watts - pc.restore_cap.limit_watts) > 1e-6
+		|| restored.window_us != pc.restore_cap.window_us {
+		return errors.new_literal(err_provider_failed, .unavailable, 'restore_power_cap provider returned mismatched cap')
+	}
+	pc.has_restore_cap = false
+	pc.restore_cap = PowerCap{}
+	return restored
 }
 
 // apply_frequency_policy checks .authorized_write mode, bound authority, live right_write,
@@ -358,10 +475,37 @@ pub fn (mut pc PowerController) apply_frequency_policy(mut reg capabilities.Capa
 	if pc.closed {
 		return errors.new_literal(err_closed, .closed, 'power controller is closed')
 	}
-	_ = reg
-	_ = tok
-	_ = pol
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	pc.check_write_auth(mut reg, tok)!
+	if pc.apply_freq_fn == unsafe { nil } {
+		return errors.new_literal(err_read_only, .unsupported, 'apply_freq_fn is not configured')
+	}
+	pol.validate()!
+	if (pc.supported_governor_mask & governor_bit(pol.governor)) == 0 {
+		return errors.new_literal(err_unsupported_governor, .unsupported, 'frequency governor not supported by controller')
+	}
+	cur := pc.status()!
+	if !cur.has_freq {
+		return errors.new_literal(err_no_restore_state, .conflict, 'current status has no restorable frequency policy')
+	}
+	if (pc.supported_governor_mask & governor_bit(cur.current_freq.governor)) == 0 {
+		return errors.new_literal(err_provider_failed, .unavailable, 'current status frequency governor not supported by controller')
+	}
+	if !pc.has_restore_freq {
+		pc.restore_freq = cur.current_freq
+		pc.has_restore_freq = true
+	}
+	applied := pc.apply_freq_fn(pol, pc.user_data) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_failed, .unavailable, 'apply_frequency_policy provider failed')
+	}
+	applied.validate() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_failed, .unavailable, 'apply_frequency_policy provider returned invalid policy')
+	}
+	if (pc.supported_governor_mask & governor_bit(applied.governor)) == 0 {
+		return errors.new_literal(err_provider_failed, .unavailable, 'apply_frequency_policy provider returned unsupported governor')
+	}
+	return applied
 }
 
 // restore_frequency_policy re-verifies bound authority and live right_write before restoring
@@ -373,9 +517,28 @@ pub fn (mut pc PowerController) restore_frequency_policy(mut reg capabilities.Ca
 	if pc.closed {
 		return errors.new_literal(err_closed, .closed, 'power controller is closed')
 	}
-	_ = reg
-	_ = tok
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	pc.check_write_auth(mut reg, tok)!
+	if !pc.has_restore_freq {
+		return errors.new_literal(err_no_restore_state, .conflict, 'no stored frequency policy restore snapshot')
+	}
+	if pc.apply_freq_fn == unsafe { nil } {
+		return errors.new_literal(err_read_only, .unsupported, 'apply_freq_fn is not configured')
+	}
+	restored := pc.apply_freq_fn(pc.restore_freq, pc.user_data) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_failed, .unavailable, 'restore_frequency_policy provider failed')
+	}
+	restored.validate() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_failed, .unavailable, 'restore_frequency_policy provider returned invalid policy')
+	}
+	if restored.governor != pc.restore_freq.governor || restored.min_khz != pc.restore_freq.min_khz
+		|| restored.max_khz != pc.restore_freq.max_khz {
+		return errors.new_literal(err_provider_failed, .unavailable, 'restore_frequency_policy provider returned mismatched policy')
+	}
+	pc.has_restore_freq = false
+	pc.restore_freq = FrequencyPolicy{}
+	return restored
 }
 
 // close disables future operations idempotently.

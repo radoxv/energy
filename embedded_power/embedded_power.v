@@ -315,15 +315,66 @@ mut:
 	valid       bool
 }
 
+fn (dp &DevicePower) find_rule(from SleepMode, to SleepMode) ?SleepTransitionRule {
+	for i := 0; i < dp.transitions.len; i++ {
+		if dp.transitions[i].from == from && dp.transitions[i].to == to {
+			return dp.transitions[i]
+		}
+	}
+	return none
+}
+
+fn (dp &DevicePower) check_rule_capabilities(rule SleepTransitionRule) ! {
+	if rule.to in [.light_sleep, .deep_sleep, .hibernate] {
+		dp.brd.require_capability(.low_power_sleep) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_unsupported_capability, .unsupported, 'board missing low_power_sleep capability')
+		}
+	}
+	dp.brd.require_capability(rule.required_capability) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_unsupported_capability, .unsupported, 'board missing required rule capability')
+	}
+}
+
 // new_device_power validates cfg, clones the target Board and transitions, and returns DevicePower.
 pub fn new_device_power(cfg DevicePowerConfig) !DevicePower {
 	cfg.validate()!
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	mut brd := cfg.board_ref.clone()!
+	mut ok := false
+	defer {
+		if !ok {
+			brd.destroy()
+		}
+	}
+	mut rules := []SleepTransitionRule{len: cfg.transitions.len, cap: cfg.transitions.len}
+	unsafe { rules.flags.set(.noslices) }
+	for i := 0; i < cfg.transitions.len; i++ {
+		rules[i] = cfg.transitions[i]
+	}
+	ok = true
+	return DevicePower{
+		sleep_fn:              cfg.sleep_fn
+		battery_fn:            cfg.battery_fn
+		user_data:             cfg.user_data
+		battery_available:     cfg.battery_available
+		clock_domain_id:       cfg.clock_domain_id
+		is_simulated_provider: cfg.is_simulated_provider
+		brd:                   brd
+		transitions:           rules
+		mode:                  cfg.initial_mode
+		valid:                 true
+	}
 }
 
 // is_valid reports whether dp is a live initialized DevicePower.
 pub fn (dp &DevicePower) is_valid() bool {
 	return dp.valid && !dp.closed
+}
+
+// is_simulated reports whether dp is backed by a simulated power provider.
+pub fn (dp &DevicePower) is_simulated() bool {
+	return dp.is_simulated_provider
 }
 
 // current_mode returns the current observed SleepMode.
@@ -342,10 +393,15 @@ pub fn (dp &DevicePower) last_wake() ?WakeEvent {
 // can_transition reports whether (from -> to) is declared and its required Board capabilities
 // (.low_power_sleep for sleep targets plus rule.required_capability) are supported.
 pub fn (dp &DevicePower) can_transition(from SleepMode, to SleepMode) bool {
-	_ = dp
-	_ = from
-	_ = to
-	return false
+	if !dp.is_valid() {
+		return false
+	}
+	rule := dp.find_rule(from, to) or { return false }
+	dp.check_rule_capabilities(rule) or {
+		errors.destroy_error(err)
+		return false
+	}
+	return true
 }
 
 // enter_sleep verifies transition legality, Board capability support (.low_power_sleep plus
@@ -358,9 +414,64 @@ pub fn (mut dp DevicePower) enter_sleep(target SleepMode, enabled_wake_mask u32)
 	if dp.closed {
 		return errors.new_literal(err_closed, .closed, 'device power is closed')
 	}
-	_ = target
-	_ = enabled_wake_mask
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if target == .unset || target == .unknown {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'target sleep mode must be concrete')
+	}
+	rule := dp.find_rule(dp.mode, target) or {
+		return errors.new_literal(err_invalid_transition, .conflict, 'illegal sleep transition')
+	}
+	dp.check_rule_capabilities(rule)!
+	if (enabled_wake_mask & ~all_wake_source_bits) != 0 {
+		return errors.new_literal(err_unsupported_wake_source, .invalid_input, 'enabled_wake_mask contains undefined bits')
+	}
+	if target in [.light_sleep, .deep_sleep, .hibernate] {
+		if enabled_wake_mask == 0 || (enabled_wake_mask & ~rule.wake_sources_mask) != 0 {
+			return errors.new_literal(err_unsupported_wake_source, .invalid_input, 'disallowed or empty wake source mask for sleep target')
+		}
+	} else if (enabled_wake_mask & ~rule.wake_sources_mask) != 0 {
+		return errors.new_literal(err_unsupported_wake_source, .invalid_input, 'disallowed wake source mask')
+	}
+	if dp.sleep_fn == unsafe { nil } {
+		return errors.new_literal(err_provider_failed, .unavailable, 'sleep provider callback is nil')
+	}
+	ev := dp.sleep_fn(target, enabled_wake_mask, dp.user_data) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_failed, .unavailable, 'sleep provider failed')
+	}
+	if ev.source == .unset {
+		return errors.new_literal(err_provider_failed, .unavailable, 'sleep provider returned unset wake source')
+	}
+	if ev.sleep_mode != target {
+		return errors.new_literal(err_provider_failed, .unavailable, 'sleep provider returned mismatched sleep mode')
+	}
+	if ev.clock_domain_id != dp.clock_domain_id {
+		return errors.new_literal(err_clock_domain_mismatch, .invalid_input, 'wake event clock_domain_id mismatch')
+	}
+	if target in [.light_sleep, .deep_sleep, .hibernate] {
+		if ev.source != .unknown && (wake_source_bit(ev.source) & enabled_wake_mask) == 0
+			&& ev.source !in [.brownout_reset, .watchdog] {
+			return errors.new_literal(err_provider_failed, .unavailable, 'sleep provider returned unenabled wake source')
+		}
+	} else if ev.source != .unknown && (wake_source_bit(ev.source) & enabled_wake_mask) == 0
+		&& ev.source !in [.brownout_reset, .power_on, .watchdog] {
+		return errors.new_literal(err_provider_failed, .unavailable, 'sleep provider returned unenabled wake source')
+	}
+	dp.last_ev = ev
+	dp.has_last_ev = true
+	dp.mode = if target in [.light_sleep, .deep_sleep, .hibernate] {
+		SleepMode.active
+	} else if target == .off {
+		if ev.source == .power_on {
+			SleepMode.active
+		} else if ev.source == .unknown && ev.slept_ns == 0 {
+			SleepMode.off
+		} else {
+			SleepMode.active
+		}
+	} else {
+		target
+	}
+	return ev
 }
 
 // battery queries the board fuel-gauge provider and validates calibrated BatteryState
@@ -372,12 +483,24 @@ pub fn (dp &DevicePower) battery() !BatteryState {
 	if dp.closed {
 		return errors.new_literal(err_closed, .closed, 'device power is closed')
 	}
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !dp.battery_available || dp.battery_fn == unsafe { nil } {
+		return errors.new_literal(err_battery_unavailable, .unavailable, 'battery telemetry unavailable')
+	}
+	st := dp.battery_fn(dp.user_data) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_failed, .unavailable, 'battery provider failed')
+	}
+	st.validate()!
+	if st.clock_domain_id != dp.clock_domain_id {
+		return errors.new_literal(err_clock_domain_mismatch, .invalid_input, 'battery state clock_domain_id mismatch')
+	}
+	return st
 }
 
 // estimate_sleep_energy estimates microjoules for transition (from -> to) over duration_ns
-// using exact overflow-checked quotient/remainder ceiling arithmetic: ceil(typical_power_uw * duration_ns / 1e9),
-// always returning resources.CostKind.estimated.
+// using exact overflow-checked quotient/remainder ceiling arithmetic: ceil(typical_power_uw * duration_ns / 1e9).
+// Returns resources.CostKind.unavailable when typical_power_uw == 0 && duration_ns > 0,
+// and resources.CostKind.estimated otherwise.
 pub fn (dp &DevicePower) estimate_sleep_energy(from SleepMode, to SleepMode, duration_ns u64) !resources.Cost {
 	if !dp.valid {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized device power')
@@ -385,10 +508,30 @@ pub fn (dp &DevicePower) estimate_sleep_energy(from SleepMode, to SleepMode, dur
 	if dp.closed {
 		return errors.new_literal(err_closed, .closed, 'device power is closed')
 	}
-	_ = from
-	_ = to
-	_ = duration_ns
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	rule := dp.find_rule(from, to) or {
+		return errors.new_literal(err_invalid_transition, .conflict, 'illegal sleep transition')
+	}
+	dp.check_rule_capabilities(rule)!
+	if rule.typical_power_uw == 0 && duration_ns > 0 {
+		return resources.unavailable_cost()
+	}
+	p := u64(rule.typical_power_uw)
+	sec := duration_ns / u64(1_000_000_000)
+	rem_ns := duration_ns % u64(1_000_000_000)
+	if p > 0 && sec > (~u64(0)) / p {
+		return errors.new_literal(err_overflow, .limit_exceeded, 'sleep energy estimate overflows u64')
+	}
+	whole_uj := p * sec
+	frac_num := p * rem_ns
+	frac_uj := if frac_num == 0 {
+		u64(0)
+	} else {
+		(frac_num - u64(1)) / u64(1_000_000_000) + u64(1)
+	}
+	if frac_uj > (~u64(0)) - whole_uj {
+		return errors.new_literal(err_overflow, .limit_exceeded, 'sleep energy estimate overflows u64')
+	}
+	return resources.estimated_cost(whole_uj + frac_uj)
 }
 
 // close disables future operations idempotently.
@@ -409,6 +552,19 @@ pub fn (mut dp DevicePower) destroy() {
 	dp.brd.destroy()
 	unsafe { dp.transitions.free() }
 	dp.transitions = []SleepTransitionRule{}
+}
+
+// wake_cost maps WakeEvent's energy to resources.CostKind.unavailable when
+// !ev.has_measured_energy, resources.CostKind.estimated when dp is simulated,
+// and resources.CostKind.measured when dp is hardware-backed.
+pub fn (dp &DevicePower) wake_cost(ev WakeEvent) resources.Cost {
+	if !ev.has_measured_energy {
+		return resources.unavailable_cost()
+	}
+	if dp.is_simulated_provider {
+		return resources.estimated_cost(ev.measured_energy_uj)
+	}
+	return resources.measured_cost(ev.measured_energy_uj)
 }
 
 // wake_energy_cost maps WakeEvent's measured energy to resources.CostKind.measured

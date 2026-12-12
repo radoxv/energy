@@ -11,6 +11,8 @@ import bench
 import bench.analysis
 import check
 import energy
+import kernels
+import kernels.stats
 import math
 
 // Explicit upper bounds preventing unbounded benchmark allocations.
@@ -255,8 +257,18 @@ pub fn (r &EnergyReport) copy_j_per_unit_into(mut dst []f64, basis EnergyBasis) 
 	if basis == .unset {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'energy basis must be set')
 	}
-	_ = dst
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	n := r.samples.len
+	if dst.len < n {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'destination buffer too small')
+	}
+	for i := 0; i < n; i++ {
+		dst[i] = if basis == .gross {
+			r.samples[i].gross_j_per_unit
+		} else {
+			r.samples[i].net_j_per_unit
+		}
+	}
+	return n
 }
 
 // destroy releases owned sample storage idempotently under -gc none.
@@ -283,14 +295,74 @@ pub:
 mut:
 	gross_series []f64
 	net_series   []f64
+	qualities    []bench.QualityObservation
 	valid        bool
 }
 
 // new_baseline constructs an independent owning EnergyBaseline from report and recorded_at.
 pub fn new_baseline(report &EnergyReport, recorded_at clock.Timestamp) !EnergyBaseline {
-	_ = report
-	_ = recorded_at
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if report == unsafe { nil } || !report.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'invalid or uninitialized energy report')
+	}
+	if !recorded_at.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid recorded_at timestamp')
+	}
+	n := report.samples.len
+	mut gross := []f64{len: n, cap: n}
+	unsafe { gross.flags.set(.noslices) }
+	mut net := []f64{len: n, cap: n}
+	unsafe { net.flags.set(.noslices) }
+	mut quals := []bench.QualityObservation{len: n, cap: n}
+	unsafe { quals.flags.set(.noslices) }
+	mut ok := false
+	defer {
+		if !ok {
+			unsafe {
+				gross.free()
+				net.free()
+				quals.free()
+			}
+		}
+	}
+	mut gm := stats.new_moments(kernels.NanPolicy.reject)!
+	mut nm := stats.new_moments(kernels.NanPolicy.reject)!
+	for i := 0; i < n; i++ {
+		g := report.samples[i].gross_j_per_unit
+		nv := report.samples[i].net_j_per_unit
+		gross[i] = g
+		net[i] = nv
+		quals[i] = report.samples[i].quality
+		gm.add(g) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_analysis_failed, .invalid_input, 'gross baseline moments overflow')
+		}
+		nm.add(nv) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_analysis_failed, .invalid_input, 'net baseline moments overflow')
+		}
+	}
+	mean_gross := gm.mean() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_analysis_failed, .invalid_input, 'gross baseline mean failed')
+	}
+	mean_net := nm.mean() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_analysis_failed, .invalid_input, 'net baseline mean failed')
+	}
+	ok = true
+	return EnergyBaseline{
+		name:              report.name
+		domain:            report.domain
+		unit:              report.unit
+		recorded_at:       recorded_at
+		reference_quality: report.reference_quality
+		mean_gross_j:      mean_gross
+		mean_net_j:        mean_net
+		gross_series:      gross
+		net_series:        net
+		qualities:         quals
+		valid:             true
+	}
 }
 
 // is_valid reports whether b is a live initialized EnergyBaseline.
@@ -312,9 +384,11 @@ pub fn (mut b EnergyBaseline) destroy() {
 	unsafe {
 		b.gross_series.free()
 		b.net_series.free()
+		b.qualities.free()
 	}
 	b.gross_series = []f64{}
 	b.net_series = []f64{}
+	b.qualities = []bench.QualityObservation{}
 }
 
 // BaselineCompareConfig configures quality-equivalent statistical comparison
@@ -357,11 +431,30 @@ pub fn (c BaselineCompareConfig) validate() ! {
 	if ac.min_samples < 2 || ac.min_samples > max_measured_runs {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'analysis_cfg min_samples must be 2..max_measured_runs')
 	}
-	if !ac.bootstrap_seed.is_valid() {
-		return errors.new_literal(err_invalid_config, .invalid_input, 'analysis_cfg bootstrap_seed must be valid')
-	}
-	if ac.bootstrap_resamples < 100 || ac.bootstrap_resamples > analysis.max_bootstrap_resamples {
-		return errors.new_literal(err_invalid_config, .invalid_input, 'analysis_cfg bootstrap_resamples must be 100..max_bootstrap_resamples')
+	match ac.decision_rule {
+		.welch_and_threshold {
+			if ac.estimator != .mean || ac.bootstrap_seed.is_valid() || ac.bootstrap_resamples != 0 {
+				return errors.new_literal(err_invalid_config, .invalid_input, 'welch_and_threshold requires .mean estimator, unset bootstrap_seed, and bootstrap_resamples == 0')
+			}
+		}
+		.mann_whitney_and_threshold {
+			if ac.estimator != .median || ac.bootstrap_seed.is_valid()
+				|| ac.bootstrap_resamples != 0 {
+				return errors.new_literal(err_invalid_config, .invalid_input, 'mann_whitney_and_threshold requires .median estimator, unset bootstrap_seed, and bootstrap_resamples == 0')
+			}
+		}
+		.bootstrap_ci_and_threshold, .conservative_all {
+			if !ac.bootstrap_seed.is_valid() {
+				return errors.new_literal(err_invalid_config, .invalid_input, 'analysis_cfg bootstrap_seed must be valid')
+			}
+			if ac.bootstrap_resamples < 100
+				|| ac.bootstrap_resamples > analysis.max_bootstrap_resamples {
+				return errors.new_literal(err_invalid_config, .invalid_input, 'analysis_cfg bootstrap_resamples must be 100..max_bootstrap_resamples')
+			}
+		}
+		.unset {
+			return errors.new_literal(err_invalid_config, .invalid_input, 'analysis_cfg decision_rule must be set')
+		}
 	}
 }
 
@@ -377,29 +470,350 @@ pub:
 	energy_ratio         f64
 }
 
+fn check_trial_context(ctx &bctx.Context) ! {
+	if ctx == unsafe { nil } || !ctx.is_initialized() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized trial context')
+	}
+	ctx.check() or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code == bctx.err_canceled {
+			return errors.new_literal(err_canceled, .canceled, 'trial context canceled')
+		}
+		if code == bctx.err_deadline_exceeded {
+			return errors.new_literal(err_deadline_exceeded, .timeout, 'trial context deadline exceeded')
+		}
+		return errors.new_literal(err_invalid_input, .invalid_input, 'trial context check failed')
+	}
+}
+
+fn map_workload_error(err IError) IError {
+	code := errors.code_of(err)
+	errors.destroy_error(err)
+	if code == bctx.err_canceled || code == err_canceled {
+		return errors.new_literal(err_canceled, .canceled, 'trial workload canceled')
+	}
+	if code == bctx.err_deadline_exceeded || code == err_deadline_exceeded {
+		return errors.new_literal(err_deadline_exceeded, .timeout, 'trial workload deadline exceeded')
+	}
+	return errors.new_literal(err_workload_failed, .unavailable, 'trial workload failed')
+}
+
 // check_quality_equivalence verifies that a and b satisfy policy and max_delta.
 pub fn check_quality_equivalence(a bench.QualityObservation, b bench.QualityObservation, policy bench.QualityEquivalencePolicy, max_delta f64) ! {
-	_ = a
-	_ = b
-	_ = policy
-	_ = max_delta
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if policy == .unset || policy == .unchecked_acknowledged {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'quality_policy must enforce quality equivalence')
+	}
+	if !math.is_finite(max_delta) || max_delta < 0.0 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'max_delta must be finite and >= 0')
+	}
+	if !a.checked || !a.passed || !b.checked || !b.passed {
+		return errors.new_literal(err_quality_mismatch, .conflict, 'both quality observations must be checked and passed')
+	}
+	match policy {
+		.require_both_passed {}
+		.require_digest_match {
+			if !a.has_digest || !b.has_digest || a.output_digest != b.output_digest {
+				return errors.new_literal(err_quality_mismatch, .conflict, 'quality output_digest mismatch')
+			}
+		}
+		.require_score_within_tol {
+			if !a.has_score || !b.has_score || !math.is_finite(a.score) || !math.is_finite(b.score) {
+				return errors.new_literal(err_quality_mismatch, .conflict, 'quality score missing or non-finite')
+			}
+			diff := math.abs(a.score - b.score)
+			if !math.is_finite(diff) || diff > max_delta {
+				return errors.new_literal(err_quality_mismatch, .conflict, 'quality score delta exceeds max_delta')
+			}
+		}
+		.unset, .unchecked_acknowledged {
+			return errors.new_literal(err_invalid_config, .invalid_input, 'quality_policy must enforce quality equivalence')
+		}
+	}
 }
 
 // run_trial executes warmup, optional idle calibration, and measured energy trial
 // runs under ctx, verifying positive denominators and passing quality on every run.
 pub fn run_trial(ctx &bctx.Context, mut meter energy.Meter, cfg TrialConfig) !EnergyReport {
 	cfg.validate()!
-	_ = ctx
-	_ = meter
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	check_trial_context(ctx)!
+	if !meter.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized energy meter')
+	}
+	if !meter.domain().equals(cfg.scope_domain) {
+		return errors.new_literal(err_domain_mismatch, .invalid_input, 'meter domain does not match trial scope_domain')
+	}
+
+	for _ in 0 .. cfg.warmup_runs {
+		check_trial_context(ctx)!
+		_ = cfg.workload_fn(ctx, cfg.user_data) or { return map_workload_error(err) }
+	}
+
+	mut is_direct := true
+	mut idle_watts := 0.0
+	mut delta_policy := energy.IdlePolicy.gross_no_idle_subtraction
+	match cfg.idle_policy {
+		.none_gross {
+			idle_watts = 0.0
+			delta_policy = .gross_no_idle_subtraction
+		}
+		.explicit_idle_watts {
+			idle_watts = cfg.explicit_idle_watts
+			delta_policy = .net_subtract_idle_clamped
+		}
+		.measured_idle_window {
+			mut idle_moments := stats.new_moments(kernels.NanPolicy.reject)!
+			zero_p := energy.new_power_watts(0.0)!
+			for _ in 0 .. cfg.idle_runs {
+				check_trial_context(ctx)!
+				ir0 := meter.read() or {
+					errors.destroy_error(err)
+					return errors.new_literal(err_meter_failed, .unavailable, 'idle calibration meter read failed')
+				}
+				ir1 := meter.read() or {
+					errors.destroy_error(err)
+					return errors.new_literal(err_meter_failed, .unavailable, 'idle calibration meter read failed')
+				}
+				if ir0.quality == .model_estimated || ir1.quality == .model_estimated {
+					if cfg.meter_quality_policy == .require_direct {
+						return errors.new_literal(err_meter_not_direct, .unsupported, 'model_estimated meter reading rejected by require_direct policy')
+					}
+					is_direct = false
+				}
+				ies := energy.measure_delta(ir0, ir1, zero_p, 0.0, .gross_no_idle_subtraction) or {
+					errors.destroy_error(err)
+					return errors.new_literal(err_meter_failed, .unavailable, 'idle calibration measure_delta failed')
+				}
+				ip := ies.gross_average_power() or {
+					errors.destroy_error(err)
+					return errors.new_literal(err_meter_failed, .unavailable, 'idle calibration average power failed')
+				}
+				idle_moments.add(ip.watts()) or {
+					errors.destroy_error(err)
+					return errors.new_literal(err_analysis_failed, .invalid_input, 'idle calibration moments overflow')
+				}
+			}
+			idle_watts = idle_moments.mean() or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_analysis_failed, .invalid_input, 'idle calibration mean failed')
+			}
+			delta_policy = .net_subtract_idle_clamped
+		}
+		.unset {
+			return errors.new_literal(err_invalid_config, .invalid_input, 'idle_policy must be set')
+		}
+	}
+	idle_power := energy.new_power_watts(idle_watts)!
+
+	mut samples := []TrialSample{cap: cfg.measured_runs}
+	unsafe { samples.flags.set(.noslices) }
+	mut gross_series := []f64{cap: cfg.measured_runs}
+	unsafe { gross_series.flags.set(.noslices) }
+	mut net_series := []f64{cap: cfg.measured_runs}
+	unsafe { net_series.flags.set(.noslices) }
+	mut ok := false
+	defer {
+		unsafe {
+			gross_series.free()
+			net_series.free()
+			if !ok {
+				samples.free()
+			}
+		}
+	}
+
+	mut power_moments := stats.new_moments(kernels.NanPolicy.reject)!
+	mut max_gross_unc_rel := 0.0
+	mut max_net_unc_rel := 0.0
+	mut has_nan_net_unc := false
+	mut ref_quality := bench.QualityObservation{}
+
+	for i := 0; i < cfg.measured_runs; i++ {
+		check_trial_context(ctx)!
+		r0 := meter.read() or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_meter_failed, .unavailable, 'trial meter start read failed')
+		}
+		work := cfg.workload_fn(ctx, cfg.user_data) or { return map_workload_error(err) }
+		r1 := meter.read() or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_meter_failed, .unavailable, 'trial meter end read failed')
+		}
+		if work == 0 {
+			return errors.new_literal(err_invalid_denominator, .invalid_input, 'workload returned 0 functional units')
+		}
+		if cfg.meter_quality_policy == .require_direct
+			&& (r0.quality == .model_estimated || r1.quality == .model_estimated) {
+			return errors.new_literal(err_meter_not_direct, .unsupported, 'model_estimated meter reading rejected by require_direct policy')
+		}
+		es := energy.measure_delta(r0, r1, idle_power, cfg.idle_uncertainty_rel, delta_policy) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_meter_failed, .unavailable, 'trial measure_delta failed')
+		}
+		avg_p := es.average_power() or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_meter_failed, .unavailable, 'trial average_power failed')
+		}
+		q := cfg.quality_fn(cfg.user_data) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_quality_failed, .conflict, 'trial quality callback failed')
+		}
+		if !q.checked || !q.passed {
+			return errors.new_literal(err_quality_failed, .conflict, 'trial quality check failed')
+		}
+		gross_j := es.gross_energy.joules()
+		net_j := es.net_energy.joules()
+		gross_jpu := gross_j / f64(work)
+		net_jpu := net_j / f64(work)
+		if !math.is_finite(gross_jpu) || !math.is_finite(net_jpu) {
+			return errors.new_literal(err_analysis_failed, .invalid_input, 'non-finite J/unit')
+		}
+		avg_w := avg_p.watts()
+		power_moments.add(avg_w) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_analysis_failed, .invalid_input, 'trial power moments overflow')
+		}
+		if es.quality != .direct_calibrated && es.quality != .direct_uncalibrated {
+			is_direct = false
+		}
+		gross_u := if r0.uncertainty_rel > r1.uncertainty_rel {
+			r0.uncertainty_rel
+		} else {
+			r1.uncertainty_rel
+		}
+		if gross_u > max_gross_unc_rel {
+			max_gross_unc_rel = gross_u
+		}
+		if math.is_nan(es.uncertainty_rel) {
+			has_nan_net_unc = true
+		} else if !has_nan_net_unc && es.uncertainty_rel > max_net_unc_rel {
+			max_net_unc_rel = es.uncertainty_rel
+		}
+		if i == 0 {
+			ref_quality = q
+		}
+		samples << TrialSample{
+			gross_joules:     gross_j
+			net_joules:       net_j
+			duration_ns:      es.duration_ns
+			avg_power_watts:  avg_w
+			verified_work:    work
+			gross_j_per_unit: gross_jpu
+			net_j_per_unit:   net_jpu
+			quality:          q
+			meter_quality:    es.quality
+		}
+		gross_series << gross_jpu
+		net_series << net_jpu
+	}
+
+	gross_ci := analysis.confidence_interval(gross_series, cfg.ci_level, cfg.ci_estimator,
+		cfg.ci_method, cfg.ci_seed, cfg.ci_resamples) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_analysis_failed, .invalid_input, 'gross confidence interval failed')
+	}
+	net_ci := analysis.confidence_interval(net_series, cfg.ci_level, cfg.ci_estimator,
+		cfg.ci_method, cfg.ci_seed, cfg.ci_resamples) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_analysis_failed, .invalid_input, 'net confidence interval failed')
+	}
+	mean_power := power_moments.mean() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_analysis_failed, .invalid_input, 'mean power calculation failed')
+	}
+	net_unc_rel := if has_nan_net_unc { math.nan() } else { max_net_unc_rel }
+
+	ok = true
+	return EnergyReport{
+		name:                  cfg.name
+		domain:                cfg.scope_domain
+		unit:                  cfg.unit
+		idle_power_watts:      idle_watts
+		idle_policy:           cfg.idle_policy
+		warmup_runs:           cfg.warmup_runs
+		gross_j_per_unit:      Uncertainty{
+			estimate:            gross_ci.estimate
+			lower:               gross_ci.lower
+			upper:               gross_ci.upper
+			confidence_level:    gross_ci.confidence_level
+			method:              gross_ci.method
+			instrumentation_rel: max_gross_unc_rel
+		}
+		net_j_per_unit:        Uncertainty{
+			estimate:            net_ci.estimate
+			lower:               net_ci.lower
+			upper:               net_ci.upper
+			confidence_level:    net_ci.confidence_level
+			method:              net_ci.method
+			instrumentation_rel: net_unc_rel
+		}
+		mean_power_watts:      mean_power
+		quality_all_passed:    true
+		reference_quality:     ref_quality
+		is_direct_measurement: is_direct
+		samples:               samples
+		valid:                 true
+	}
 }
 
 // compare_baseline compares candidate against base only after proving unit,
 // domain (when required), and quality equivalence.
 pub fn compare_baseline(base &EnergyBaseline, candidate &EnergyReport, cfg BaselineCompareConfig) !EnergyComparison {
 	cfg.validate()!
-	_ = base
-	_ = candidate
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if base == unsafe { nil } || !base.is_valid() || candidate == unsafe { nil }
+		|| !candidate.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'invalid or uninitialized baseline or candidate report')
+	}
+	if !base.unit.compatible_with(candidate.unit) {
+		return errors.new_literal(err_unit_mismatch, .invalid_input, 'baseline and candidate functional units are incompatible')
+	}
+	domain_matched := base.domain.equals(candidate.domain)
+	if cfg.domain_match_policy == .require_same_domain && !domain_matched {
+		return errors.new_literal(err_domain_mismatch, .invalid_input, 'baseline and candidate energy domains do not match')
+	}
+	check_quality_equivalence(base.reference_quality, candidate.reference_quality, cfg.quality_policy,
+		cfg.max_quality_delta)!
+	for q in base.qualities {
+		check_quality_equivalence(base.reference_quality, q, cfg.quality_policy, cfg.max_quality_delta)!
+	}
+	for s in candidate.samples {
+		check_quality_equivalence(base.reference_quality, s.quality, cfg.quality_policy,
+			cfg.max_quality_delta)!
+	}
+
+	if cfg.analysis_cfg.decision_rule == .bootstrap_ci_and_threshold
+		|| cfg.analysis_cfg.decision_rule == .conservative_all {
+		total_samples := u64(base.sample_count()) + u64(candidate.sample_count())
+		if u64(cfg.analysis_cfg.bootstrap_resamples) > analysis.max_bootstrap_work / total_samples {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'combined bootstrap work exceeds analysis.max_bootstrap_work')
+		}
+	}
+
+	cand_n := candidate.sample_count()
+	mut cand_series := []f64{len: cand_n, cap: cand_n}
+	unsafe { cand_series.flags.set(.noslices) }
+	defer {
+		unsafe { cand_series.free() }
+	}
+	candidate.copy_j_per_unit_into(mut cand_series, cfg.energy_basis)!
+	base_series := if cfg.energy_basis == .gross { base.gross_series } else { base.net_series }
+
+	st := analysis.compare_samples(base_series, cand_series, cfg.analysis_cfg) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_analysis_failed, .invalid_input, 'baseline statistical comparison failed')
+	}
+	energy_ratio := if st.baseline_estimate > 0.0 {
+		st.candidate_estimate / st.baseline_estimate
+	} else {
+		math.nan()
+	}
+	return EnergyComparison{
+		stats:                st
+		quality_equivalent:   true
+		domain_matched:       domain_matched
+		unit_matched:         true
+		baseline_j_per_unit:  st.baseline_estimate
+		candidate_j_per_unit: st.candidate_estimate
+		energy_ratio:         energy_ratio
+	}
 }

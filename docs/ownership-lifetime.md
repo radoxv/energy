@@ -1,11 +1,8 @@
 # Ownership, Lifetime, and `-gc none` Discipline — `radoxv/energy`
 
-Every module in `radoxv/energy` is designed to compile and execute under both
-default Boehm GC and `-gc none` with **0 leaks** verified by Linux GCC
-ASan/LSan/UBSan (`make lsan` and `make ext-probe`) once Phase 4 implementation
-and test suites land. (During Phase 3, public interfaces and examples are
-type-checked under `-W -gc none -check`; runtime sanitizer proof is established
-in Phase 4.)
+Every module in `radoxv/energy` compiles and passes tests under both default
+Boehm GC and `-gc none` with **0 leaks** verified by Linux GCC ASan/LSan/UBSan
+(`make lsan` and `make ext-probe`).
 
 ## 1. Single-Owner Value vs Owning Resource Classification
 

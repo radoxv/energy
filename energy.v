@@ -12,6 +12,7 @@ import base.errors
 import kernels.units
 import math
 import observe.meters
+import sync.stdatomic
 import time
 
 // version is the current library release version matching v.mod.
@@ -513,6 +514,10 @@ pub fn (c MeterConfig) validate() ! {
 // opaque meter_id and baseline_gen. On the first reading of a baseline, has_delta is false
 // and delta_energy is invalid (never fabricated as 0).
 pub struct Reading {
+	has_exact_ticks bool
+	cum_ticks_lo    u64
+	cum_ticks_hi    u64
+	tick_scale_j    f64
 pub:
 	meter_id        u64
 	baseline_gen    u64
@@ -547,16 +552,31 @@ pub:
 	uncertainty_rel f64
 }
 
+fn compute_average_power(d Domain, e Energy, duration_ns u64) !Power {
+	if !d.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid sample domain')
+	}
+	if !e.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'invalid sample energy')
+	}
+	if duration_ns == 0 {
+		return errors.new_literal(err_invalid_duration, .invalid_input, 'sample duration_ns must be > 0')
+	}
+	watts := e.joules() / (f64(duration_ns) * 1e-9)
+	if !math.is_finite(watts) {
+		return errors.new_literal(err_overflow, .limit_exceeded, 'average power overflow')
+	}
+	return new_power_watts(watts)
+}
+
 // average_power computes net average power (net_energy / duration), requiring duration_ns > 0.
 pub fn (s EnergySample) average_power() !Power {
-	_ = s
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	return compute_average_power(s.domain, s.net_energy, s.duration_ns)
 }
 
 // gross_average_power computes gross average power (gross_energy / duration), requiring duration_ns > 0.
 pub fn (s EnergySample) gross_average_power() !Power {
-	_ = s
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	return compute_average_power(s.domain, s.gross_energy, s.duration_ns)
 }
 
 // ScopeTotal holds the non-overlapping aggregate energy across EnergySamples in a
@@ -584,13 +604,35 @@ mut:
 	prev_mono_ns u64
 	cumulative_j f64
 	wrap_count   u64
+	cum_ticks_lo u64
+	cum_ticks_hi u64
+}
+
+struct InstanceIdCounter {
+mut:
+	next u64 = 1
+}
+
+const instance_id_counter = InstanceIdCounter{}
+
+// next_instance_id returns a strictly monotonic non-zero process-unique identifier (0 alloc).
+pub fn next_instance_id() u64 {
+	ptr := unsafe { &u64(&instance_id_counter.next) }
+	for {
+		cur := stdatomic.load_u64(ptr)
+		next := if cur == ~u64(0) { u64(1) } else { cur + u64(1) }
+		if stdatomic.compare_and_swap_u64(ptr, cur, next) {
+			return cur
+		}
+	}
+	return u64(1)
 }
 
 // new_meter constructs a validated Meter with unique meter_id and baseline_gen == 1.
 pub fn new_meter(cfg MeterConfig) !Meter {
 	cfg.validate()!
 	return Meter{
-		id:           1
+		id:           next_instance_id()
 		cfg:          cfg
 		valid:        true
 		baseline_gen: 1
@@ -623,7 +665,105 @@ pub fn (mut m Meter) read() !Reading {
 	if !m.valid {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized meter')
 	}
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	raw := m.cfg.read_fn(m.cfg.user_data) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_failed, .unavailable, 'meter provider read failed')
+	}
+	if raw.quality == .unset {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'raw sample quality must be set')
+	}
+	if raw.quality == .unavailable {
+		return errors.new_literal(err_unavailable, .unavailable, 'meter reading unavailable')
+	}
+	if raw.clock_domain_id != m.cfg.clock_domain_id {
+		return errors.new_literal(err_clock_domain_mismatch, .invalid_input, 'raw sample clock_domain_id mismatch')
+	}
+	if raw.raw_ticks > m.cfg.counter.max_raw {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'raw_ticks exceeds counter max_raw')
+	}
+	if raw.has_wall_time && !raw.wall_time.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid raw sample wall_time')
+	}
+	if !m.has_prev {
+		zero_energy := new_energy_joules(0.0)!
+		m.has_prev = true
+		m.prev_raw = raw.raw_ticks
+		m.prev_mono_ns = raw.mono_ns
+		m.cumulative_j = 0.0
+		m.cum_ticks_lo = 0
+		m.cum_ticks_hi = 0
+		return Reading{
+			has_exact_ticks: true
+			cum_ticks_lo:    0
+			cum_ticks_hi:    0
+			tick_scale_j:    m.cfg.counter.joules_per_tick
+			meter_id:        m.id
+			baseline_gen:    m.baseline_gen
+			domain:          m.cfg.domain
+			energy:          zero_energy
+			delta_energy:    Energy{}
+			has_delta:       false
+			raw_ticks:       raw.raw_ticks
+			mono_ns:         raw.mono_ns
+			clock_domain_id: raw.clock_domain_id
+			quality:         raw.quality
+			wrapped:         false
+			uncertainty_rel: m.cfg.calibration_uncertainty_rel
+			has_wall_time:   raw.has_wall_time
+			wall_time:       raw.wall_time
+		}
+	}
+	if raw.mono_ns < m.prev_mono_ns {
+		return errors.new_literal(err_clock_regression, .invalid_input, 'monotonic clock regression in meter read')
+	}
+	dt_ns := raw.mono_ns - m.prev_mono_ns
+	if m.cfg.counter.max_sample_interval_ns > 0 && dt_ns > m.cfg.counter.max_sample_interval_ns {
+		return errors.new_literal(err_counter_wrap, .invalid_input, 'sample interval exceeds max_sample_interval_ns')
+	}
+	delta_ticks, wrapped := counter_delta_ticks(m.prev_raw, raw.raw_ticks, m.cfg.counter)!
+	next_lo := m.cum_ticks_lo + delta_ticks
+	if m.cum_ticks_hi == ~u64(0) && next_lo < m.cum_ticks_lo {
+		return errors.new_literal(err_overflow, .limit_exceeded, 'meter cumulative ticks overflow')
+	}
+	next_hi := m.cum_ticks_hi + if next_lo < m.cum_ticks_lo { u64(1) } else { u64(0) }
+	delta_j := f64(delta_ticks) * m.cfg.counter.joules_per_tick
+	if !math.is_finite(delta_j) {
+		return errors.new_literal(err_overflow, .limit_exceeded, 'meter delta energy overflow')
+	}
+	next_cum := m.cumulative_j + delta_j
+	if !math.is_finite(next_cum) {
+		return errors.new_literal(err_overflow, .limit_exceeded, 'meter cumulative energy overflow')
+	}
+	d_energy := new_energy_joules(delta_j)!
+	c_energy := new_energy_joules(next_cum)!
+	m.prev_raw = raw.raw_ticks
+	m.prev_mono_ns = raw.mono_ns
+	m.cumulative_j = next_cum
+	m.cum_ticks_lo = next_lo
+	m.cum_ticks_hi = next_hi
+	if wrapped {
+		m.wrap_count++
+	}
+	return Reading{
+		has_exact_ticks: true
+		cum_ticks_lo:    next_lo
+		cum_ticks_hi:    next_hi
+		tick_scale_j:    m.cfg.counter.joules_per_tick
+		meter_id:        m.id
+		baseline_gen:    m.baseline_gen
+		domain:          m.cfg.domain
+		energy:          c_energy
+		delta_energy:    d_energy
+		has_delta:       true
+		raw_ticks:       raw.raw_ticks
+		mono_ns:         raw.mono_ns
+		clock_domain_id: raw.clock_domain_id
+		quality:         raw.quality
+		wrapped:         wrapped
+		uncertainty_rel: m.cfg.calibration_uncertainty_rel
+		has_wall_time:   raw.has_wall_time
+		wall_time:       raw.wall_time
+	}
 }
 
 // reset_baseline clears m's counter baseline and increments baseline_gen so readings
@@ -638,6 +778,8 @@ pub fn (mut m Meter) reset_baseline() ! {
 	m.prev_mono_ns = 0
 	m.cumulative_j = 0.0
 	m.wrap_count = 0
+	m.cum_ticks_lo = 0
+	m.cum_ticks_hi = 0
 }
 
 // MeasureScope owns an acyclic hierarchy of measurement Domains and enforces
@@ -650,11 +792,78 @@ mut:
 	valid   bool
 }
 
+fn find_domain_idx(domains []Domain, id u32) int {
+	for i := 0; i < domains.len; i++ {
+		if domains[i].id == id {
+			return i
+		}
+	}
+	return -1
+}
+
+fn quality_rank(q MeasurementQuality) int {
+	return match q {
+		.direct_calibrated { 1 }
+		.direct_uncalibrated { 2 }
+		.model_estimated { 3 }
+		.unavailable { 4 }
+		.unset { 5 }
+	}
+}
+
+fn worst_quality_of(a MeasurementQuality, b MeasurementQuality) MeasurementQuality {
+	return if quality_rank(a) >= quality_rank(b) { a } else { b }
+}
+
 // new_measure_scope validates unique domain IDs, existing parents, and acyclicity,
 // returning an owning MeasureScope.
 pub fn new_measure_scope(domains []Domain) !MeasureScope {
-	_ = domains
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if domains.len == 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'measure scope requires at least one domain')
+	}
+	if domains.len > max_scope_domains {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'measure scope exceeds max_scope_domains')
+	}
+	for i := 0; i < domains.len; i++ {
+		if !domains[i].is_valid() {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'invalid domain in measure scope')
+		}
+		for j := i + 1; j < domains.len; j++ {
+			if domains[i].id == domains[j].id {
+				return errors.new_literal(err_invalid_input, .invalid_input, 'duplicate domain id in measure scope')
+			}
+		}
+	}
+	for d in domains {
+		if d.has_parent && find_domain_idx(domains, d.parent_id) < 0 {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'dangling parent_id in measure scope')
+		}
+	}
+	for i := 0; i < domains.len; i++ {
+		mut cur := i
+		for step := 0; step < domains.len; step++ {
+			if !domains[cur].has_parent {
+				break
+			}
+			pidx := find_domain_idx(domains, domains[cur].parent_id)
+			if pidx < 0 {
+				break
+			}
+			if pidx == i || step == domains.len - 1 {
+				return errors.new_literal(err_overlapping_domains, .conflict, 'cycle detected in measure scope domains')
+			}
+			cur = pidx
+		}
+	}
+	mut cloned := []Domain{cap: domains.len}
+	unsafe { cloned.flags.set(.noslices) }
+	for d in domains {
+		cloned << d
+	}
+	return MeasureScope{
+		domains: cloned
+		valid:   true
+	}
 }
 
 // is_valid reports whether s is a live initialized MeasureScope.
@@ -669,16 +878,34 @@ pub fn (s &MeasureScope) len() int {
 
 // contains_domain reports whether domain_id is registered in s.
 pub fn (s &MeasureScope) contains_domain(domain_id u32) bool {
-	_ = s
-	_ = domain_id
-	return false
+	if !s.valid || domain_id == 0 {
+		return false
+	}
+	return find_domain_idx(s.domains, domain_id) >= 0
 }
 
 // is_ancestor reports whether ancestor_id is a strict ancestor of descendant_id in s.
 pub fn (s &MeasureScope) is_ancestor(ancestor_id u32, descendant_id u32) bool {
-	_ = s
-	_ = ancestor_id
-	_ = descendant_id
+	if !s.valid || ancestor_id == 0 || descendant_id == 0 || ancestor_id == descendant_id {
+		return false
+	}
+	mut idx := find_domain_idx(s.domains, descendant_id)
+	if idx < 0 {
+		return false
+	}
+	for _ in 0 .. s.domains.len {
+		if !s.domains[idx].has_parent {
+			return false
+		}
+		pid := s.domains[idx].parent_id
+		if pid == ancestor_id {
+			return true
+		}
+		idx = find_domain_idx(s.domains, pid)
+		if idx < 0 {
+			return false
+		}
+	}
 	return false
 }
 
@@ -690,8 +917,76 @@ pub fn (s &MeasureScope) sum_non_overlapping(samples []EnergySample) !ScopeTotal
 	if !s.valid {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized measure scope')
 	}
-	_ = samples
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if samples.len == 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'samples must not be empty')
+	}
+	ref_clock := samples[0].clock_domain_id
+	ref_start := samples[0].start_mono_ns
+	ref_end := samples[0].end_mono_ns
+	for smp in samples {
+		if !smp.domain.is_valid() {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'invalid sample domain')
+		}
+		idx := find_domain_idx(s.domains, smp.domain.id)
+		if idx < 0 || !s.domains[idx].equals(smp.domain) {
+			return errors.new_literal(err_domain_mismatch, .invalid_input, 'sample domain not in measure scope')
+		}
+		if smp.quality == .unavailable {
+			return errors.new_literal(err_unavailable, .unavailable, 'unavailable sample in measure scope')
+		}
+		if smp.quality == .unset {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'unset sample quality in measure scope')
+		}
+		if !smp.gross_energy.is_valid() || !smp.net_energy.is_valid() {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'invalid sample energy')
+		}
+		if smp.duration_ns == 0 || smp.end_mono_ns <= smp.start_mono_ns
+			|| smp.end_mono_ns - smp.start_mono_ns != smp.duration_ns {
+			return errors.new_literal(err_invalid_duration, .invalid_input, 'invalid sample duration or window')
+		}
+		if smp.clock_domain_id == 0 || smp.clock_domain_id != ref_clock {
+			return errors.new_literal(err_clock_domain_mismatch, .invalid_input, 'sample clock_domain_id mismatch')
+		}
+		if smp.start_mono_ns != ref_start || smp.end_mono_ns != ref_end {
+			return errors.new_literal(err_invalid_duration, .invalid_input, 'sample window mismatch across scope')
+		}
+		if !math.is_nan(smp.uncertainty_rel)
+			&& (!math.is_finite(smp.uncertainty_rel) || smp.uncertainty_rel < 0.0) {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'invalid sample uncertainty_rel')
+		}
+	}
+	for i := 0; i < samples.len; i++ {
+		for j := i + 1; j < samples.len; j++ {
+			id_i := samples[i].domain.id
+			id_j := samples[j].domain.id
+			if id_i == id_j || s.is_ancestor(id_i, id_j) || s.is_ancestor(id_j, id_i) {
+				return errors.new_literal(err_overlapping_domains, .conflict, 'overlapping domains in measure scope')
+			}
+		}
+	}
+	mut total_gross := new_energy_joules(0.0)!
+	mut total_net := new_energy_joules(0.0)!
+	mut worst := samples[0].quality
+	mut has_nan_u := false
+	mut max_u := 0.0
+	for smp in samples {
+		total_gross = total_gross.add(smp.gross_energy)!
+		total_net = total_net.add(smp.net_energy)!
+		worst = worst_quality_of(worst, smp.quality)
+		if math.is_nan(smp.uncertainty_rel) {
+			has_nan_u = true
+		} else if !has_nan_u && smp.uncertainty_rel > max_u {
+			max_u = smp.uncertainty_rel
+		}
+	}
+	return ScopeTotal{
+		gross_energy:    total_gross
+		net_energy:      total_net
+		worst_quality:   worst
+		uncertainty_rel: if has_nan_u { math.nan() } else { max_u }
+		domain_count:    samples.len
+		clock_domain_id: ref_clock
+	}
 }
 
 // destroy releases owned domain storage idempotently under -gc none.
@@ -708,31 +1003,170 @@ pub fn (mut s MeasureScope) destroy() {
 // handling full 64-bit counters (max_raw == ~u64(0)) without u64 overflow.
 pub fn counter_delta_ticks(prev_raw u64, next_raw u64, spec CounterSpec) !(u64, bool) {
 	spec.validate()!
-	_ = prev_raw
-	_ = next_raw
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if prev_raw > spec.max_raw || next_raw > spec.max_raw {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'counter raw ticks exceed max_raw')
+	}
+	if next_raw >= prev_raw {
+		return next_raw - prev_raw, false
+	}
+	if spec.wrap_policy == .reject_wrap {
+		return errors.new_literal(err_counter_wrap, .invalid_input, 'counter wrapped under reject_wrap policy')
+	}
+	delta := (spec.max_raw - prev_raw) + next_raw + u64(1)
+	return delta, true
 }
 
 // measure_delta computes a differential EnergySample between start and end readings
 // from the same meter_id, baseline_gen, Domain, and clock_domain_id with positive duration.
 pub fn measure_delta(start Reading, end Reading, idle_power Power, idle_uncertainty_rel f64, policy IdlePolicy) !EnergySample {
-	_ = start
-	_ = end
-	_ = idle_power
-	_ = idle_uncertainty_rel
-	_ = policy
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if policy == .unset {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'idle policy must be set')
+	}
+	if !start.domain.is_valid() || !end.domain.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid reading domain')
+	}
+	if start.meter_id == 0 || end.meter_id == 0 || start.baseline_gen == 0 || end.baseline_gen == 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid reading meter_id or baseline_gen')
+	}
+	if start.quality == .unavailable || end.quality == .unavailable {
+		return errors.new_literal(err_unavailable, .unavailable, 'cannot measure delta from unavailable reading')
+	}
+	if start.quality == .unset || end.quality == .unset {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'reading quality must be set')
+	}
+	if !start.energy.is_valid() || !end.energy.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid reading energy')
+	}
+	if !start.domain.equals(end.domain) || start.meter_id != end.meter_id
+		|| start.baseline_gen != end.baseline_gen {
+		return errors.new_literal(err_domain_mismatch, .invalid_input, 'reading domain, meter_id, or baseline_gen mismatch')
+	}
+	if start.clock_domain_id == 0 || start.clock_domain_id != end.clock_domain_id {
+		return errors.new_literal(err_clock_domain_mismatch, .invalid_input, 'reading clock_domain_id mismatch')
+	}
+	if end.mono_ns <= start.mono_ns {
+		return errors.new_literal(err_invalid_duration, .invalid_input, 'end.mono_ns must be > start.mono_ns')
+	}
+	if end.energy.joules() < start.energy.joules() {
+		return errors.new_literal(err_underflow, .invalid_input, 'end energy must be >= start energy')
+	}
+	if !math.is_finite(start.uncertainty_rel) || start.uncertainty_rel < 0.0
+		|| start.uncertainty_rel > 1.0 || !math.is_finite(end.uncertainty_rel)
+		|| end.uncertainty_rel < 0.0 || end.uncertainty_rel > 1.0
+		|| !math.is_finite(idle_uncertainty_rel) || idle_uncertainty_rel < 0.0
+		|| idle_uncertainty_rel > 1.0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'uncertainty_rel must be finite and in [0, 1]')
+	}
+	mut gross := Energy{}
+	if start.has_exact_ticks && end.has_exact_ticks && start.tick_scale_j > 0.0
+		&& math.f64_bits(start.tick_scale_j) == math.f64_bits(end.tick_scale_j) {
+		if end.cum_ticks_hi < start.cum_ticks_hi
+			|| (end.cum_ticks_hi == start.cum_ticks_hi && end.cum_ticks_lo < start.cum_ticks_lo) {
+			return errors.new_literal(err_underflow, .invalid_input, 'end cumulative ticks must be >= start cumulative ticks')
+		}
+		borrow := if end.cum_ticks_lo < start.cum_ticks_lo { u64(1) } else { u64(0) }
+		diff_lo := end.cum_ticks_lo - start.cum_ticks_lo
+		diff_hi := end.cum_ticks_hi - start.cum_ticks_hi - borrow
+		gross_j := (f64(diff_hi) * 18446744073709551616.0 + f64(diff_lo)) * start.tick_scale_j
+		if !math.is_finite(gross_j) {
+			return errors.new_literal(err_overflow, .limit_exceeded, 'gross energy overflow')
+		}
+		gross = new_energy_joules(gross_j)!
+	} else {
+		gross = end.energy.sub(start.energy)!
+	}
+	dur_ns := end.mono_ns - start.mono_ns
+	dur_sec := f64(dur_ns) * 1e-9
+	mut idle_e := Energy{}
+	mut net := Energy{}
+	match policy {
+		.gross_no_idle_subtraction {
+			idle_e = new_energy_joules(0.0)!
+			net = gross
+		}
+		.net_subtract_idle_clamped {
+			if !idle_power.is_valid() {
+				return errors.new_literal(err_invalid_input, .invalid_input, 'invalid idle_power')
+			}
+			idle_j := idle_power.watts() * dur_sec
+			if !math.is_finite(idle_j) {
+				return errors.new_literal(err_overflow, .limit_exceeded, 'idle energy overflow')
+			}
+			idle_e = new_energy_joules(idle_j)!
+			net_j := if gross.joules() > idle_j { gross.joules() - idle_j } else { 0.0 }
+			net = new_energy_joules(net_j)!
+		}
+		.net_subtract_idle_strict {
+			if !idle_power.is_valid() {
+				return errors.new_literal(err_invalid_input, .invalid_input, 'invalid idle_power')
+			}
+			idle_j := idle_power.watts() * dur_sec
+			if !math.is_finite(idle_j) {
+				return errors.new_literal(err_overflow, .limit_exceeded, 'idle energy overflow')
+			}
+			idle_e = new_energy_joules(idle_j)!
+			net = gross.sub(idle_e)!
+		}
+		.unset {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'idle policy must be set')
+		}
+	}
+	cal_u := if start.uncertainty_rel > end.uncertainty_rel {
+		start.uncertainty_rel
+	} else {
+		end.uncertainty_rel
+	}
+	mut unc_rel := 0.0
+	if policy == .gross_no_idle_subtraction {
+		unc_rel = cal_u
+	} else {
+		abs_g := gross.joules() * cal_u
+		abs_i := idle_e.joules() * idle_uncertainty_rel
+		abs_net := math.sqrt(abs_g * abs_g + abs_i * abs_i)
+		unc_rel = if net.joules() > 0.0 {
+			abs_net / net.joules()
+		} else if abs_net == 0.0 {
+			0.0
+		} else {
+			math.nan()
+		}
+	}
+	return EnergySample{
+		domain:          start.domain
+		gross_energy:    gross
+		net_energy:      net
+		idle_energy:     idle_e
+		start_mono_ns:   start.mono_ns
+		end_mono_ns:     end.mono_ns
+		duration_ns:     dur_ns
+		clock_domain_id: start.clock_domain_id
+		idle_policy:     policy
+		quality:         worst_quality_of(start.quality, end.quality)
+		uncertainty_rel: unc_rel
+	}
 }
 
 // record_sample_to_meters exports sample's net energy (J) and average power (W)
 // to an observe.meters.MeterRegistry.
 pub fn record_sample_to_meters(reg &meters.MeterRegistry, energy_h meters.GaugeHandle, power_h meters.GaugeHandle, labels []meters.Label, sample EnergySample) ! {
-	_ = reg
-	_ = energy_h
-	_ = power_h
-	_ = labels
-	_ = sample
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if reg == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'nil meter registry')
+	}
+	if !energy_h.is_valid() || !power_h.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid meter gauge handle')
+	}
+	if sample.quality == .unset {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'unset sample quality')
+	}
+	if sample.quality == .unavailable {
+		return errors.new_literal(err_unavailable, .unavailable, 'unavailable sample quality')
+	}
+	if !sample.net_energy.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid sample net_energy')
+	}
+	avg_p := sample.average_power()!
+	reg.gauge_set(energy_h, sample.net_energy.joules(), labels)!
+	reg.gauge_set(power_h, avg_p.watts(), labels)!
 }
 
 // is_physical_hardware_calibrated honestly reports false: physical meter

@@ -21,13 +21,7 @@ Windows cross-check, and DRIFT behavioural contracts.
 | DRIFT contracts | `make drift-check`, `make drift-sweep`, `make drift-gate` | Schema/policy validation, complete `bind.code` coverage, fresh `-gc none` bridge execution + mutant kill gate across all 8 contracts / 96 cases |
 | Windows cross-check | `v -os windows -check` / CI `windows-latest` | Cross-platform portability (zero POSIX-only leaks) |
 
-## 2. Test Taxonomy (Executed in Phase 4)
-
-> **Phase-3 status note:** During Phase 3 (interfaces & contracts), static
-> checks (`check-imports`, `check-docs`, `fmt`, `vet`, `lint`, `drift-check`,
-> `drift-sweep`, `bridge-provenance`, `v -W -gc none -check`, and
-> `v -os windows -check`) run; runtime targets (`test`, `lsan`, `ext-probe`,
-> `drift-gate`) become active once Phase 4 implementation and tests land.
+## 2. Test Taxonomy
 
 1. **Unit & negative tests (`*_test.v`):** positive happy paths, `.unset` and
    zero-value fail-closed checks, NaN/`+-Inf`/negative/overflow/out-of-bounds

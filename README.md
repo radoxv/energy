@@ -52,10 +52,9 @@ embedded sleep/wake/battery management.
   - **Non-audited accounting disclosure:** `energy.carbon.SciReport` sets
     `is_audited_ghg_inventory == false`; hardware calibration, grid factors,
     and external physical safety interlocks remain outside the library.
-- **Dual memory mode (GC default & `-gc none`):** designed to compile and run
-  under both default GC and `-gc none` with idempotent `destroy()` and zero-boxing
-  provider callbacks (`make lsan`, `make ext-probe`, and `make lint` verify the
-  implementation once Phase 4 lands).
+- **Dual memory mode (GC default & `-gc none`):** verified for **0 leaks**
+  under Linux GCC ASan/LSan/UBSan (`make lsan` and `make ext-probe`) and
+  **0 diagnostics** under `vlint` (`make lint`).
 - **Strictly acyclic Phase-07 DAG:** runtime dependencies are limited
   exclusively to [`radoxv/base`](https://github.com/radoxv/base),
   [`radoxv/bench`](https://github.com/radoxv/bench),
@@ -212,7 +211,11 @@ fn run() ! {
 	est := budget.new_estimate(30.0, 35.0, 0.1, 1, resources.CostKind.estimated)!
 	mut res := eb.acquire(&ctx, est, 0.99, true, 1_000_000_000)!
 	settlement := eb.settle(mut res, sample.net_energy, sample.quality, 0.99, true)!
-	println('net_j=${sample.net_energy.joules():.2f} avg_w=${avg_w.watts():.2f} sci=${sci.sci_gco2e_per_unit:.6f} overshoot_j=${settlement.reservation_overshoot_joules:.2f}')
+	summary := 'net_j=${sample.net_energy.joules():.2f} avg_w=${avg_w.watts():.2f} sci=${sci.sci_gco2e_per_unit:.6f} overshoot_j=${settlement.reservation_overshoot_joules:.2f}'
+	defer {
+		unsafe { summary.free() }
+	}
+	println(summary)
 }
 
 fn main() {
@@ -224,10 +227,8 @@ fn main() {
 }
 ```
 
-> **Phase-3 status note:** Public interfaces, validators, examples, and DRIFT
-> contracts are currently type-checked against the pinned toolchain; runtime
-> implementation, native/law tests, sanitizer runs, and DRIFT bridge execution
-> follow owner contract approval in Phase 4.
+From the repository checkout, run the full 8-module tour and native suites with
+`V_C_ERROR_BUG_REPORT_DISABLED=1 make test` (or `v run examples/basic`).
 
 ## Modules
 

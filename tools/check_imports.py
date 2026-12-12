@@ -28,6 +28,7 @@ ALLOWED_RUNTIME_IMPORTS = {
         'kernels.units',
         'math',
         'observe.meters',
+        'sync.stdatomic',
         'time',
     },
     'energy.trials': {

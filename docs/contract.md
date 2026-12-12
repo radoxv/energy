@@ -9,12 +9,12 @@ behavioural contract source for `radoxv/energy`. Documentation (`README.md`,
 - Area configuration: [`.drift/config.toml`](../.drift/config.toml) (`pack = "core@1"`, `proof = "verified"`, owner-sealed `[approval]`).
 - Typed domain profile: [`.drift/profiles/energy-api@1.toml`](../.drift/profiles/energy-api@1.toml).
 - Vendored V test bridge: `tools/drift/bridges/drift_v/` verified by `PROVENANCE.sha256` (`make bridge-provenance`).
-- Bridge test drivers: `tools/drift/tests/energy_*_drift_test.v` (dev-only; authored and executed in Phase 4 after owner contract approval; never imported by production modules).
-- **8 contracts / 96 declared cases** (12 cases per module, all `<= 12` cases per contract, explicit `scope.indirect = "none"`, verified structurally by `drift check .drift` and `drift sweep .drift/contracts --root . --json`).
+- Bridge test drivers: `tools/drift/tests/energy_*_drift_test.v` (dev-only; never imported by production modules).
+- **8 contracts / 96 cases** (12 cases per module, all `<= 12` cases per contract, explicit `scope.indirect = "none"`, verified by `drift check .drift`, `drift sweep .drift/contracts --root . --json`, and `make drift-gate`).
 
 ## 2. Contract Registry
 
-| Contract ID | File | Surface | Bound Code | Declared Cases |
+| Contract ID | File | Surface | Bound Code | Cases |
 | --- | --- | --- | --- | --- |
 | `energy-core` | `.drift/contracts/energy-core.toml` | `energy` | `energy.v` | 12 |
 | `energy-trials` | `.drift/contracts/energy-trials.toml` | `energy.trials` (V6 `energy.bench`) | `trials/*.v` | 12 |

@@ -102,7 +102,7 @@ lsan: vmod-shim
 ext-probe: vmod-shim
 	@tmp='$(CURDIR)/.build/ext-probe.'$$$$; mkdir -p "$$tmp"; \
 	trap 'rm -rf "$$tmp"' EXIT; \
-	printf 'module main\nimport benchmark\nimport bench\nimport embedded\nimport energy\nimport energy.trials\nimport energy.budget\nimport energy.carbon\nimport energy.power\nimport energy.schedule\nimport energy.grid\nimport energy.embedded_power\nfn main() {\n\tmut bm := benchmark.new_benchmark()\n\tbm.stop()\n\t_ = bench.version\n\t_ = embedded.version\n\t_ = energy.version\n\t_ = trials.IdleCalibrationPolicy.unset\n\t_ = budget.EnforcementKind.unset\n\t_ = carbon.AccountingMethod.unset\n\t_ = power.AccessMode.unset\n\t_ = schedule.FlexibilityKind.unset\n\t_ = grid.SignConvention.unset\n\t_ = embedded_power.SleepMode.unset\n}\n' > "$$tmp/shadow_probe.v"; \
+	printf 'module main\nimport benchmark\nimport bench\nimport embedded\nimport energy\nimport energy.trials\nimport energy.budget\nimport energy.carbon\nimport energy.power\nimport energy.schedule\nimport energy.grid\nimport energy.embedded_power\nfn main() {\n\t_ = benchmark.start\n\t_ = bench.version\n\t_ = embedded.version\n\t_ = energy.version\n\t_ = trials.IdleCalibrationPolicy.unset\n\t_ = budget.EnforcementKind.unset\n\t_ = carbon.AccountingMethod.unset\n\t_ = power.AccessMode.unset\n\t_ = schedule.FlexibilityKind.unset\n\t_ = grid.SignConvention.unset\n\t_ = embedded_power.SleepMode.unset\n}\n' > "$$tmp/shadow_probe.v"; \
 	VMODULES='$(VMODULES_PATH)' '$(V)' -W -o "$$tmp/shadow_gc" "$$tmp/shadow_probe.v"; \
 	"$$tmp/shadow_gc" >/dev/null; \
 	VMODULES='$(VMODULES_PATH)' '$(V)' -W -nocache -gc none -cc gcc -cflags '-O0 -fsanitize=address,leak,undefined' -o "$$tmp/shadow_lsan" "$$tmp/shadow_probe.v"; \

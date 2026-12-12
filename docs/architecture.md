@@ -55,7 +55,7 @@ radoxv/energy (Phase 07 — Specialist / Vertical):
                                       kernels.{cpu,units},
                                       security, security.capabilities, vlib:{math}
   Layer 0:  energy                ──► base.{clock,errors}, kernels.units,
-                                      observe.meters, vlib:{math,time}
+                                      observe.meters, vlib:{math,sync.stdatomic,time}
 ```
 
 ### Runtime vs Dev Import Separation

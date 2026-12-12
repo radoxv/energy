@@ -489,7 +489,7 @@ fn run_demo() ! {
 		auth.destroy()
 	}
 	permit := grid.authorize_dispatch(&auth, &plan, mut cap_reg, exec_tok, t0)!
-	_ = grid.run_dispatch(&auth, &plan, permit, t0)!
+	_ = grid.run_dispatch(mut auth, &plan, permit, mut cap_reg, t0)!
 
 	// 8. energy.embedded_power (with energy.power.ThermalSensor bridge)
 	mut rt_prof := realtime.new_profile('cortex-m4-sim', 'freertos-sim', .gc_none, .soft_deadline)!
@@ -551,7 +551,11 @@ fn run_demo() ! {
 	bat := dp.battery()!
 	_ = embedded_power.battery_thermal_sensor(bat, 1, 60.0)!
 
-	println('energy=${energy.version} sci=${sci.sci_gco2e_per_unit:.6f} chosen=${dec.chosen_start_sec} plan_cost=${plan.total_cost:.2f} wake_uj=${ev.measured_energy_uj} soc=${bat.soc_percent:.1f}')
+	summary := 'energy=${energy.version} sci=${sci.sci_gco2e_per_unit:.6f} chosen=${dec.chosen_start_sec} plan_cost=${plan.total_cost:.2f} wake_uj=${ev.measured_energy_uj} soc=${bat.soc_percent:.1f}'
+	defer {
+		unsafe { summary.free() }
+	}
+	println(summary)
 }
 
 fn main() {
