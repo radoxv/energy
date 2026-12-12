@@ -1,0 +1,137 @@
+drift = "0.3"
+id = "energy-budget"
+intent = "Verify module energy.budget: unset quality/thermal fail-closed, exact microjoule ceiling quantization, strict separation of acquired estimated leases vs caller-reported measured energy, explicit overshoot, error-atomic hard-limit rejection, release without fake measure, missing/stale/critical thermal rejection, quality floor enforcement, active-lease reset guard, and honest hardware-enforcement disclosure."
+
+[use]
+profile = "energy-api@1"
+
+[scope]
+surface = "energy.budget"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["budget/*.v"]
+
+[cases.budget-unset-quality-floor-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "budget_unset_quality_floor"
+then.ok = false
+then.error_code = "170201"
+then.category = "invalid_input"
+
+[cases.budget-acquire-and-settle-separates-estimate-and-measure]
+at = ["unit"]
+writes = []
+when.operation = "budget_acquire_settle_separation"
+when.float_input = 20.0
+when.float_secondary = 18.0
+then.ok = true
+then.error_code = ""
+then.float_output = 18.0
+then.float_secondary = 0.0
+then.bool_output = true
+
+[cases.budget-sub-microjoule-estimate-rounds-up-to-1uj]
+at = ["unit"]
+writes = []
+when.operation = "budget_sub_uj_ceil"
+when.float_input = 1e-9
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+
+[cases.budget-overshoot-declared-explicitly]
+at = ["unit"]
+writes = []
+when.operation = "budget_overshoot_declared"
+when.float_input = 20.0
+when.float_secondary = 35.0
+then.ok = true
+then.error_code = ""
+then.float_output = 15.0
+then.bool_output = true
+
+[cases.budget-hard-limit-exceeded-atomic]
+at = ["unit"]
+writes = []
+when.operation = "budget_hard_limit_atomic"
+when.float_input = 150.0
+then.ok = false
+then.error_code = "170207"
+then.category = "limit_exceeded"
+then.int_output = 0
+then.bool_output = true
+
+[cases.budget-release-returns-reservation-without-fake-measure]
+at = ["unit"]
+writes = []
+when.operation = "budget_release_no_fake_measure"
+when.float_input = 25.0
+then.ok = true
+then.error_code = ""
+then.float_output = 0.0
+then.int_output = 0
+
+[cases.budget-missing-thermal-observation-rejected-atomic]
+at = ["unit"]
+writes = []
+when.operation = "budget_missing_thermal_atomic"
+then.ok = false
+then.error_code = "170208"
+then.category = "unavailable"
+then.bool_output = true
+
+[cases.budget-stale-thermal-rejected-atomic]
+at = ["unit"]
+writes = []
+when.operation = "budget_stale_thermal_atomic"
+then.ok = false
+then.error_code = "170209"
+then.category = "unavailable"
+then.bool_output = true
+
+[cases.budget-critical-thermal-rejected-atomic]
+at = ["unit"]
+writes = []
+when.operation = "budget_critical_thermal_atomic"
+then.ok = false
+then.error_code = "170208"
+then.category = "unavailable"
+then.bool_output = true
+
+[cases.budget-quality-floor-violation-rejected-atomic]
+at = ["unit"]
+writes = []
+when.operation = "budget_quality_floor_atomic"
+when.float_input = 0.8
+then.ok = false
+then.error_code = "170210"
+then.category = "conflict"
+then.bool_output = true
+
+[cases.budget-reset-refused-with-active-reservation]
+at = ["unit"]
+writes = []
+when.operation = "budget_reset_with_active_lease"
+then.ok = false
+then.error_code = "170212"
+then.category = "conflict"
+then.int_output = 1
+
+[cases.budget-enforcement-honesty-never-claims-verified-hw]
+at = ["unit"]
+writes = []
+when.operation = "budget_enforcement_honesty"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = true
+
+[approval]
+behavior_ref = "dr2b:725f5b3a67c7"
+assurance_ref = "dr2a:17c0819a3e8f"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T19:26:51Z

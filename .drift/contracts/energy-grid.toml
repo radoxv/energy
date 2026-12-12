@@ -1,0 +1,127 @@
+drift = "0.3"
+id = "energy-grid"
+intent = "Verify module energy.grid: unset sign convention fail-closed, bad-quality telemetry rejection, storage SOC/efficiency validation, multi-interval LP dispatch power balance, SOC conservation, per-load allocation, and tariff arbitrage cost savings, strictly simulated-only plan output, infeasible feeder cap and stale forecast rejection, and separated authorize_dispatch (zero actuation) vs run_dispatch enforcing bound authority, target scope, and plan freshness."
+
+[use]
+profile = "energy-api@1"
+
+[scope]
+surface = "energy.grid"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["grid/*.v"]
+
+[cases.grid-unset-sign-convention-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "grid_unset_sign_convention"
+then.ok = false
+then.error_code = "170601"
+then.category = "invalid_input"
+
+[cases.grid-meter-reading-bad-quality-rejected]
+at = ["unit"]
+writes = []
+when.operation = "grid_meter_bad_quality"
+then.ok = false
+then.error_code = "170606"
+then.category = "invalid_input"
+
+[cases.grid-storage-invalid-soc-or-zero-cap-rate-rejected]
+at = ["unit"]
+writes = []
+when.operation = "grid_storage_invalid"
+then.ok = false
+then.error_code = "170603"
+then.category = "invalid_input"
+
+[cases.grid-dispatch-lp-power-balance-and-per-load-allocation]
+at = ["unit"]
+writes = []
+when.operation = "grid_dispatch_power_balance"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 2
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.grid-dispatch-lp-arbitrages-tariff-with-lower-cost]
+at = ["unit"]
+writes = []
+when.operation = "grid_dispatch_tariff_arbitrage"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.grid-dispatch-infeasible-import-cap-rejected]
+at = ["unit"]
+writes = []
+when.operation = "grid_dispatch_infeasible_import"
+then.ok = false
+then.error_code = "170609"
+then.category = "conflict"
+
+[cases.grid-dispatch-stale-forecast-rejected]
+at = ["unit"]
+writes = []
+when.operation = "grid_dispatch_stale_forecast"
+then.ok = false
+then.error_code = "170608"
+then.category = "unavailable"
+
+[cases.grid-authorize-dispatch-produces-permit-without-actuating]
+at = ["unit"]
+writes = []
+when.operation = "grid_authorize_no_effect"
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.bool_output = true
+
+[cases.grid-authorize-dispatch-rejects-wrong-scope-token]
+at = ["unit"]
+writes = []
+when.operation = "grid_authorize_wrong_scope"
+then.ok = false
+then.error_code = "170611"
+then.category = "conflict"
+then.int_output = 0
+
+[cases.grid-authorize-dispatch-rejects-wrong-authority]
+at = ["unit"]
+writes = []
+when.operation = "grid_authorize_wrong_authority"
+then.ok = false
+then.error_code = "170611"
+then.category = "conflict"
+then.int_output = 0
+
+[cases.grid-authorize-dispatch-rejects-stale-plan]
+at = ["unit"]
+writes = []
+when.operation = "grid_authorize_stale_plan"
+then.ok = false
+then.error_code = "170615"
+then.category = "unavailable"
+then.int_output = 0
+
+[cases.grid-run-dispatch-executes-with-valid-permit]
+at = ["unit"]
+writes = []
+when.operation = "grid_run_dispatch_allowed"
+then.ok = true
+then.error_code = ""
+then.int_output = 77
+then.int_secondary = 1
+then.bool_output = true
+
+[approval]
+behavior_ref = "dr2b:b3cb1093a998"
+assurance_ref = "dr2a:14e039bef112"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T19:26:51Z

@@ -1,0 +1,128 @@
+drift = "0.3"
+id = "energy-schedule"
+intent = "Verify module energy.schedule: unset policy fail-closed, inflexible immediate jobs never deferred, deferrable jobs pick lower-carbon feasible slots preserving accounting_method, stale vs future forecast precedence, uncertainty-robust pricing, min_savings_ratio baseline preservation, capacity/deadline/power-energy consistency enforcement, and bounded LP batch energy conservation with numeric residuals."
+
+[use]
+profile = "energy-api@1"
+
+[scope]
+surface = "energy.schedule"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["schedule/*.v"]
+
+[cases.schedule-unset-policy-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "schedule_unset_policy"
+then.ok = false
+then.error_code = "170501"
+then.category = "invalid_input"
+
+[cases.schedule-inflexible-job-never-deferred]
+at = ["unit"]
+writes = []
+when.operation = "schedule_inflexible_never_deferred"
+then.ok = true
+then.error_code = ""
+then.int_output = 1700000000
+then.status = "inflexible_job"
+then.bool_output = false
+
+[cases.schedule-deferrable-job-chooses-lower-carbon-slot]
+at = ["unit"]
+writes = []
+when.operation = "schedule_deferrable_lower_carbon"
+then.ok = true
+then.error_code = ""
+then.int_output = 1700003600
+then.float_output = 1550.0
+then.bool_output = true
+
+[cases.schedule-stale-forecast-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "schedule_stale_fail_closed"
+then.ok = false
+then.error_code = "170506"
+then.category = "unavailable"
+
+[cases.schedule-future-forecast-rejected]
+at = ["unit"]
+writes = []
+when.operation = "schedule_future_forecast"
+then.ok = false
+then.error_code = "170511"
+then.category = "invalid_input"
+
+[cases.schedule-stale-forecast-fallback-immediate]
+at = ["unit"]
+writes = []
+when.operation = "schedule_stale_fallback_immediate"
+then.ok = true
+then.error_code = ""
+then.int_output = 1700000000
+then.status = "stale_forecast"
+then.bool_output = true
+
+[cases.schedule-robust-uncertainty-policy-prefers-low-upper-bound]
+at = ["unit"]
+writes = []
+when.operation = "schedule_robust_uncertainty"
+then.ok = true
+then.error_code = ""
+then.int_output = 1700003600
+then.bool_output = true
+
+[cases.schedule-min-savings-threshold-keeps-baseline]
+at = ["unit"]
+writes = []
+when.operation = "schedule_min_savings_baseline"
+then.ok = true
+then.error_code = ""
+then.int_output = 1700000000
+then.status = "below_min_savings"
+then.bool_output = true
+
+[cases.schedule-insufficient-capacity-infeasible]
+at = ["unit"]
+writes = []
+when.operation = "schedule_insufficient_capacity"
+then.ok = false
+then.error_code = "170507"
+then.category = "conflict"
+
+[cases.schedule-deadline-or-energy-power-violation-rejected]
+at = ["unit"]
+writes = []
+when.operation = "schedule_deadline_invalid"
+then.ok = false
+then.error_code = "170503"
+then.category = "invalid_input"
+
+[cases.schedule-batch-lp-rejects-non-interruptible-job]
+at = ["unit"]
+writes = []
+when.operation = "schedule_batch_lp_wrong_kind"
+then.ok = false
+then.error_code = "170503"
+then.category = "invalid_input"
+
+[cases.schedule-batch-lp-conserves-job-energy-and-carbon]
+at = ["unit"]
+writes = []
+when.operation = "schedule_batch_lp_conservation"
+then.ok = true
+then.error_code = ""
+then.float_output = 1000.0
+then.bool_output = true
+then.bool_secondary = true
+
+[approval]
+behavior_ref = "dr2b:40c29f44fb6d"
+assurance_ref = "dr2a:e3d58b6cb317"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T19:26:51Z

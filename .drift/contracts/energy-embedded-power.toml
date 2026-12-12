@@ -1,0 +1,129 @@
+drift = "0.3"
+id = "energy-embedded-power"
+intent = "Verify module energy.embedded_power (V6 embedded.power): unset initial mode fail-closed, board-capability gating (.low_power_sleep + rule capability), illegal transition and disallowed wake source rejection with atomicity, provider WakeEvent clock-domain verification, measured vs estimated vs unavailable Cost separation, calibrated BatteryState and ThermalSensor bridge, unavailable/out-of-range battery rejection, and closed-device err_closed."
+
+[use]
+profile = "energy-api@1"
+
+[scope]
+surface = "energy.embedded_power"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["embedded_power/*.v"]
+
+[cases.embedded-power-unset-initial-mode-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "ep_unset_initial_mode"
+then.ok = false
+then.error_code = "170701"
+then.category = "invalid_input"
+
+[cases.embedded-power-supported-sleep-and-wake-attribution]
+at = ["unit"]
+writes = []
+when.operation = "ep_sleep_wake_supported"
+then.ok = true
+then.error_code = ""
+then.status = "rtc_alarm"
+then.int_output = 120
+then.bool_output = true
+
+[cases.embedded-power-missing-low-power-sleep-capability-rejected]
+at = ["unit"]
+writes = []
+when.operation = "ep_missing_board_capability_atomic"
+then.ok = false
+then.error_code = "170704"
+then.category = "unsupported"
+then.bool_output = true
+
+[cases.embedded-power-illegal-transition-rejected-atomic]
+at = ["unit"]
+writes = []
+when.operation = "ep_illegal_transition_atomic"
+then.ok = false
+then.error_code = "170705"
+then.category = "conflict"
+then.bool_output = true
+
+[cases.embedded-power-disallowed-wake-source-rejected-atomic]
+at = ["unit"]
+writes = []
+when.operation = "ep_disallowed_wake_atomic"
+then.ok = false
+then.error_code = "170706"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.embedded-power-wake-event-clock-domain-mismatch-rejected]
+at = ["unit"]
+writes = []
+when.operation = "ep_wake_clock_mismatch"
+then.ok = false
+then.error_code = "170710"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.embedded-power-measured-vs-estimated-vs-unavailable-cost]
+at = ["unit"]
+writes = []
+when.operation = "ep_cost_provenance_separation"
+then.ok = true
+then.error_code = ""
+then.int_output = 250
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.embedded-power-battery-calibrated-and-thermal-bridge]
+at = ["unit"]
+writes = []
+when.operation = "ep_battery_calibrated"
+then.ok = true
+then.error_code = ""
+then.float_output = 82.5
+then.float_secondary = 28.0
+then.bool_output = true
+
+[cases.embedded-power-battery-unavailable-never-zero]
+at = ["unit"]
+writes = []
+when.operation = "ep_battery_unavailable"
+then.ok = false
+then.error_code = "170707"
+then.category = "unavailable"
+
+[cases.embedded-power-battery-out-of-range-soc-rejected]
+at = ["unit"]
+writes = []
+when.operation = "ep_battery_invalid_soc"
+when.float_input = 105.0
+then.ok = false
+then.error_code = "170708"
+then.category = "invalid_input"
+
+[cases.embedded-power-closed-device-returns-err-closed]
+at = ["unit"]
+writes = []
+when.operation = "ep_closed_device"
+then.ok = false
+then.error_code = "170711"
+then.category = "closed"
+
+[cases.embedded-power-sleep-mode-maps-to-embedded-power-state]
+at = ["unit"]
+writes = []
+when.operation = "ep_power_state_mapping"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+
+[approval]
+behavior_ref = "dr2b:b0cb575b31bc"
+assurance_ref = "dr2a:98318fa370fd"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T19:26:51Z

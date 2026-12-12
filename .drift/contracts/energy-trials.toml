@@ -1,0 +1,124 @@
+drift = "0.3"
+id = "energy-trials"
+intent = "Verify module energy.trials (V6 energy.bench P1): warmup/idle calibration with concrete J/unit output, unset policy and invalid CI config rejection, zero denominator, quality failure, direct-meter policy, context cancellation, and quality/unit/domain-equivalent baseline comparisons rejecting unchecked or higher_is_better configs."
+
+[use]
+profile = "energy-api@1"
+
+[scope]
+surface = "energy.trials"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["trials/*.v"]
+
+[cases.trial-warmup-idle-and-j-per-unit-value]
+at = ["unit"]
+writes = []
+when.operation = "trials_run_basic"
+when.int_input = 4
+then.ok = true
+then.error_code = ""
+then.int_output = 4
+then.float_output = 0.26
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.trial-unset-meter-quality-policy-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "trials_unset_policy"
+then.ok = false
+then.error_code = "170101"
+then.category = "invalid_input"
+
+[cases.trial-student-t-with-seed-rejected-by-validate]
+at = ["unit"]
+writes = []
+when.operation = "trials_invalid_student_t_seed"
+then.ok = false
+then.error_code = "170101"
+then.category = "invalid_input"
+
+[cases.trial-zero-denominator-rejected]
+at = ["unit"]
+writes = []
+when.operation = "trials_zero_denominator"
+then.ok = false
+then.error_code = "170106"
+then.category = "invalid_input"
+
+[cases.trial-quality-failure-rejected]
+at = ["unit"]
+writes = []
+when.operation = "trials_quality_failed"
+then.ok = false
+then.error_code = "170107"
+then.category = "conflict"
+
+[cases.trial-estimated-meter-rejected-when-direct-required]
+at = ["unit"]
+writes = []
+when.operation = "trials_require_direct_rejects_estimated"
+then.ok = false
+then.error_code = "170111"
+then.category = "unsupported"
+
+[cases.trial-canceled-context-rejected]
+at = ["unit"]
+writes = []
+when.operation = "trials_canceled_context"
+then.ok = false
+then.error_code = "170104"
+then.category = "canceled"
+
+[cases.baseline-compare-equivalent-quality-improved]
+at = ["unit"]
+writes = []
+when.operation = "trials_compare_improved"
+then.ok = true
+then.error_code = ""
+then.status = "improved"
+then.float_output = 0.5
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.baseline-compare-unchecked-quality-policy-rejected]
+at = ["unit"]
+writes = []
+when.operation = "trials_compare_unchecked_rejected"
+then.ok = false
+then.error_code = "170101"
+then.category = "invalid_input"
+
+[cases.baseline-compare-quality-mismatch-rejected]
+at = ["unit"]
+writes = []
+when.operation = "trials_compare_quality_mismatch"
+then.ok = false
+then.error_code = "170108"
+then.category = "conflict"
+
+[cases.baseline-compare-unit-mismatch-rejected]
+at = ["unit"]
+writes = []
+when.operation = "trials_compare_unit_mismatch"
+then.ok = false
+then.error_code = "170109"
+then.category = "invalid_input"
+
+[cases.baseline-compare-domain-mismatch-rejected]
+at = ["unit"]
+writes = []
+when.operation = "trials_compare_domain_mismatch"
+then.ok = false
+then.error_code = "170110"
+then.category = "invalid_input"
+
+[approval]
+behavior_ref = "dr2b:04ac452825b1"
+assurance_ref = "dr2a:13e3f6e31cc9"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T19:26:51Z

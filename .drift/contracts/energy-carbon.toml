@@ -1,0 +1,125 @@
+drift = "0.3"
+id = "energy-carbon"
+intent = "Verify module energy.carbon: unset accounting method rejection, operational emissions (kWh * gCO2e/kWh), stale vs future-dated intensity enforcement, time-share/resource-share/combined embodied hardware allocation and bounds, GSF SCI ((E*I + M)/R) with single Option embodied source, TimeWindow ordering, and same-region Intensity aggregation."
+
+[use]
+profile = "energy-api@1"
+
+[scope]
+surface = "energy.carbon"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["carbon/*.v"]
+
+[cases.carbon-unset-accounting-method-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "carbon_unset_method"
+then.ok = false
+then.error_code = "170301"
+then.category = "invalid_input"
+
+[cases.operational-emissions-kwh-times-intensity]
+at = ["unit"]
+writes = []
+when.operation = "carbon_operational_basic"
+when.float_input = 2.0
+when.float_secondary = 300.0
+then.ok = true
+then.error_code = ""
+then.float_output = 600.0
+then.bool_output = true
+
+[cases.operational-stale-intensity-rejected]
+at = ["unit"]
+writes = []
+when.operation = "carbon_operational_stale"
+then.ok = false
+then.error_code = "170306"
+then.category = "unavailable"
+
+[cases.operational-future-dated-intensity-rejected]
+at = ["unit"]
+writes = []
+when.operation = "carbon_operational_future"
+then.ok = false
+then.error_code = "170312"
+then.category = "invalid_input"
+
+[cases.embodied-time-share-and-resource-share-methods]
+at = ["unit"]
+writes = []
+when.operation = "carbon_embodied_separate_methods"
+then.ok = true
+then.error_code = ""
+then.float_output = 500.0
+then.float_secondary = 25000.0
+
+[cases.embodied-time-and-resource-share-allocation]
+at = ["unit"]
+writes = []
+when.operation = "carbon_embodied_combined"
+when.float_input = 100000.0
+then.ok = true
+then.error_code = ""
+then.float_output = 250.0
+
+[cases.embodied-duration-exceeding-lifespan-rejected]
+at = ["unit"]
+writes = []
+when.operation = "carbon_embodied_over_lifespan"
+then.ok = false
+then.error_code = "170303"
+then.category = "invalid_input"
+
+[cases.sci-report-combines-operational-and-embodied]
+at = ["unit"]
+writes = []
+when.operation = "carbon_sci_combined"
+then.ok = true
+then.error_code = ""
+then.float_output = 8.5
+then.bool_output = false
+
+[cases.sci-zero-functional-unit-rejected]
+at = ["unit"]
+writes = []
+when.operation = "carbon_sci_zero_denominator"
+when.float_input = 0.0
+then.ok = false
+then.error_code = "170307"
+then.category = "invalid_input"
+
+[cases.time-window-inverted-or-invalid-rejected]
+at = ["unit"]
+writes = []
+when.operation = "carbon_window_inverted"
+then.ok = false
+then.error_code = "170305"
+then.category = "invalid_input"
+
+[cases.intensity-aggregate-moments-same-region]
+at = ["unit"]
+writes = []
+when.operation = "carbon_aggregate_same_region"
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.float_output = 200.0
+
+[cases.intensity-aggregate-region-mismatch-rejected]
+at = ["unit"]
+writes = []
+when.operation = "carbon_aggregate_region_mismatch"
+then.ok = false
+then.error_code = "170308"
+then.category = "invalid_input"
+
+[approval]
+behavior_ref = "dr2b:ec4603f18493"
+assurance_ref = "dr2a:ec859356e0a6"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T19:26:51Z

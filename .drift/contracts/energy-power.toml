@@ -1,0 +1,135 @@
+drift = "0.3"
+id = "energy-power"
+intent = "Verify module energy.power: unset access mode fail-closed, explicit read-only observation and write rejection, bound-authority capability-gated power cap and DVFS frequency apply & restore, wrong-authority and revoked-capability rejection with zero callback calls, restore-without-snapshot rejection, hardware bounds and supported-governor enforcement, unavailable thermal sensor never zero, and distinct unknown device status."
+
+[use]
+profile = "energy-api@1"
+
+[scope]
+surface = "energy.power"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["power/*.v"]
+
+[cases.controller-unset-access-mode-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "power_unset_access_mode"
+then.ok = false
+then.error_code = "170401"
+then.category = "invalid_input"
+
+[cases.controller-read-only-status-succeeds]
+at = ["unit"]
+writes = []
+when.operation = "power_read_only_status"
+then.ok = true
+then.error_code = ""
+then.status = "active"
+then.bool_output = true
+
+[cases.controller-read-only-rejects-power-cap-write]
+at = ["unit"]
+writes = []
+when.operation = "power_read_only_rejects_write"
+then.ok = false
+then.error_code = "170404"
+then.category = "unsupported"
+then.int_output = 0
+then.bool_output = true
+
+[cases.controller-authorized-write-applies-and-restores-cap]
+at = ["unit"]
+writes = []
+when.operation = "power_apply_and_restore_cap"
+when.float_input = 45.0
+then.ok = true
+then.error_code = ""
+then.float_output = 45.0
+then.float_secondary = 65.0
+then.bool_output = false
+
+[cases.controller-restore-without-snapshot-rejected]
+at = ["unit"]
+writes = []
+when.operation = "power_restore_no_snapshot"
+then.ok = false
+then.error_code = "170408"
+then.category = "conflict"
+then.int_output = 0
+
+[cases.controller-wrong-authority-registry-denied-atomic]
+at = ["unit"]
+writes = []
+when.operation = "power_wrong_authority_atomic"
+then.ok = false
+then.error_code = "170405"
+then.category = "conflict"
+then.int_output = 0
+then.bool_output = true
+
+[cases.controller-revoked-capability-denied-on-apply-and-restore]
+at = ["unit"]
+writes = []
+when.operation = "power_revoked_capability_atomic"
+then.ok = false
+then.error_code = "170405"
+then.category = "conflict"
+then.int_output = 0
+then.bool_output = true
+
+[cases.controller-cap-out-of-controller-bounds-rejected-atomic]
+at = ["unit"]
+writes = []
+when.operation = "power_cap_out_of_bounds_atomic"
+when.float_input = 250.0
+then.ok = false
+then.error_code = "170406"
+then.category = "invalid_input"
+then.int_output = 0
+then.bool_output = true
+
+[cases.controller-unsupported-governor-rejected-atomic]
+at = ["unit"]
+writes = []
+when.operation = "power_unsupported_governor_atomic"
+then.ok = false
+then.error_code = "170407"
+then.category = "unsupported"
+then.int_output = 0
+then.bool_output = true
+
+[cases.controller-authorized-frequency-apply-and-restore]
+at = ["unit"]
+writes = []
+when.operation = "power_apply_and_restore_freq"
+then.ok = true
+then.error_code = ""
+then.status = "balanced"
+then.bool_output = true
+
+[cases.thermal-sensor-unavailable-never-zero]
+at = ["unit"]
+writes = []
+when.operation = "power_thermal_unavailable"
+then.ok = false
+then.error_code = "170409"
+then.category = "unavailable"
+
+[cases.device-status-unknown-distinct-from-active]
+at = ["unit"]
+writes = []
+when.operation = "power_status_unknown"
+then.ok = true
+then.error_code = ""
+then.status = "unknown"
+then.bool_output = false
+
+[approval]
+behavior_ref = "dr2b:4b50ffc67afb"
+assurance_ref = "dr2a:79eefecf4b38"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T19:26:51Z

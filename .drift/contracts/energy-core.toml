@@ -1,0 +1,132 @@
+drift = "0.3"
+id = "energy-core"
+intent = "Verify root module energy: J/kWh/Quantity round-trip, negative/NaN/unset rejection, full-width wrap-around CounterSpec with interval bound and error-atomic Meter reads, unavailable-never-zero and clock-domain checks, differential measure_delta with idle subtraction/strict underflow/zero-duration rejection, and MeasureScope non-overlapping EnergySample aggregation preserving worst-case provenance."
+
+[use]
+profile = "energy-api@1"
+
+[scope]
+surface = "energy"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["energy.v"]
+
+[cases.energy-kwh-and-quantity-roundtrip]
+at = ["unit"]
+writes = []
+when.operation = "core_energy_roundtrip"
+when.float_input = 1.5
+then.ok = true
+then.error_code = ""
+then.float_output = 5400000.0
+then.bool_output = true
+
+[cases.energy-negative-or-nan-rejected]
+at = ["unit"]
+writes = []
+when.operation = "core_energy_negative_and_nan"
+when.float_input = -1.0
+then.ok = false
+then.error_code = "170003"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.meter-unset-wrap-policy-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "core_meter_unset_policy"
+then.ok = false
+then.error_code = "170001"
+then.category = "invalid_input"
+
+[cases.meter-wrap-64bit-modulo-and-interval-bound]
+at = ["unit"]
+writes = []
+when.operation = "core_meter_wrap_64bit_modulo"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.bool_output = true
+
+[cases.meter-wrap-reject-policy-atomic]
+at = ["unit"]
+writes = []
+when.operation = "core_meter_wrap_reject_atomic"
+when.int_input = 65500
+when.int_arg = 100
+then.ok = false
+then.error_code = "170008"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.meter-unavailable-never-zero-atomic]
+at = ["unit"]
+writes = []
+when.operation = "core_meter_unavailable_atomic"
+then.ok = false
+then.error_code = "170005"
+then.category = "unavailable"
+then.bool_output = true
+
+[cases.meter-clock-regression-and-domain-mismatch-atomic]
+at = ["unit"]
+writes = []
+when.operation = "core_meter_clock_mismatch_atomic"
+then.ok = false
+then.error_code = "170007"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.measure-delta-idle-subtraction-and-power]
+at = ["unit"]
+writes = []
+when.operation = "core_measure_delta_idle"
+when.float_input = 36.0
+when.float_secondary = 2.0
+then.ok = true
+then.error_code = ""
+then.float_output = 32.0
+then.float_secondary = 16.0
+
+[cases.measure-delta-zero-duration-rejected]
+at = ["unit"]
+writes = []
+when.operation = "core_measure_delta_zero_duration"
+then.ok = false
+then.error_code = "170011"
+then.category = "invalid_input"
+
+[cases.measure-delta-strict-idle-underflow-rejected]
+at = ["unit"]
+writes = []
+when.operation = "core_measure_delta_strict_underflow"
+then.ok = false
+then.error_code = "170012"
+then.category = "invalid_input"
+
+[cases.measure-scope-non-overlapping-preserves-worst-quality]
+at = ["unit"]
+writes = []
+when.operation = "core_scope_non_overlapping_mixed_quality"
+then.ok = true
+then.error_code = ""
+then.float_output = 45.0
+then.status = "model_estimated"
+
+[cases.measure-scope-rejects-overlap-and-cycle]
+at = ["unit"]
+writes = []
+when.operation = "core_scope_overlapping_and_cycle"
+then.ok = false
+then.error_code = "170009"
+then.category = "conflict"
+then.bool_output = true
+
+[approval]
+behavior_ref = "dr2b:73adf10e17ad"
+assurance_ref = "dr2a:c0f65e8643d0"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T19:26:51Z
