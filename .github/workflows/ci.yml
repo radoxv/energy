@@ -17,7 +17,7 @@ jobs:
   ci:
     uses: radoxv/.github/.github/workflows/v-library-ci.yml@a8a45ac9df90b393952265f4d144ab356530e0d4 # v1.0.5
     with:
-      v_deps: 'radoxv/base@v0.2.3:base,radoxv/memory@v0.1.1:memory,radoxv/kernels@v0.2.1:kernels,radoxv/collections@v0.1.1:collections,radoxv/tasks@v0.1.1:tasks,radoxv/check@v0.1.0:check,radoxv/bench@v0.1.1:bench,radoxv/codec@v0.1.1:codec,radoxv/storage@v0.1.4:storage,radoxv/embedded@v0.1.1:embedded,radoxv/flow@v0.1.2:flow,radoxv/tensor@v0.1.0:tensor,radoxv/linalg@v0.1.0:linalg,radoxv/observe@v0.1.0:observe,radoxv/state@v0.1.0:state,radoxv/inspect@v0.1.1:inspect,radoxv/security@v0.1.0:security'
+      v_deps: 'radoxv/base@v0.2.3:base,radoxv/memory@v0.2.0:memory,radoxv/kernels@v0.2.1:kernels,radoxv/collections@v0.1.1:collections,radoxv/tasks@v0.1.1:tasks,radoxv/check@v0.1.0:check,radoxv/bench@v0.2.0:bench,radoxv/codec@v0.1.1:codec,radoxv/storage@v0.1.4:storage,radoxv/embedded@v0.1.1:embedded,radoxv/flow@v0.1.2:flow,radoxv/tensor@v0.1.0:tensor,radoxv/linalg@v0.1.0:linalg,radoxv/observe@v0.1.0:observe,radoxv/state@v0.1.0:state,radoxv/inspect@v0.1.2:inspect,radoxv/security@v0.1.0:security'
       run_ext_probe: true
       run_lsan: true
       run_tsan: false
