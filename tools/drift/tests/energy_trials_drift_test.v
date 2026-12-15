@@ -10,6 +10,7 @@ import drift_v
 import energy
 import energy.trials
 import kernels.random
+import math
 import x.json2
 
 struct DriftTrialStub {
@@ -81,6 +82,67 @@ fn make_drift_meter(d energy.Domain, st &DriftTrialStub) !energy.Meter {
 		clock_domain_id:             1
 		calibration_uncertainty_rel: 0.01
 	})
+}
+
+fn build_drift_report_with_idle(name_str string, d energy.Domain, unit bench.FunctionalUnit, n_runs int, tick_step u64, idle_w f64, q bench.QualityObservation) !trials.EnergyReport {
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	samples := make_drift_samples(n_runs, tick_step, .direct_calibrated)
+	mut st := DriftTrialStub{
+		samples: samples
+		work:    10
+		qual:    q
+	}
+	defer {
+		unsafe { st.samples.free() }
+	}
+	mut m := make_drift_meter(d, &st)!
+	return trials.run_trial(&ctx, mut m, trials.TrialConfig{
+		name:                 bench.new_label(name_str)!
+		scope_domain:         d
+		unit:                 unit
+		measured_runs:        n_runs
+		idle_policy:          if idle_w == 0.0 {
+			trials.IdleCalibrationPolicy.none_gross
+		} else {
+			trials.IdleCalibrationPolicy.explicit_idle_watts
+		}
+		explicit_idle_watts:  idle_w
+		idle_uncertainty_rel: 0.01
+		meter_quality_policy: .require_direct
+		ci_level:             0.95
+		ci_method:            .student_t
+		ci_estimator:         .mean
+		workload_fn:          drift_trials_workload
+		quality_fn:           drift_trials_quality
+		user_data:            voidptr(&st)
+	})
+}
+
+fn format_frontier_names(f &trials.ParetoFrontier) !string {
+	mut out := []u8{cap: 64}
+	unsafe { out.flags.set(.noslices) }
+	defer {
+		unsafe { out.free() }
+	}
+	mut scratch := []u8{len: 64, cap: 64}
+	unsafe { scratch.flags.set(.noslices) }
+	defer {
+		unsafe { scratch.free() }
+	}
+	for i := 0; i < f.len(); i++ {
+		pt := f.point_at(i) or { return error('missing frontier point') }
+		if i > 0 {
+			out << u8(`,`)
+		}
+		n := pt.name.format_into(mut scratch)!
+		for j := 0; j < n; j++ {
+			out << scratch[j]
+		}
+	}
+	return out.bytestr()
 }
 
 fn build_drift_report(d energy.Domain, unit bench.FunctionalUnit, n_runs int, tick_step u64, q bench.QualityObservation) !trials.EnergyReport {
@@ -458,6 +520,587 @@ fn run_trials_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				errors.destroy_error(err)
 			}
 		}
+		'trials_pareto_basic' {
+			// Build a clamped-net EnergyReport whose net instrumentation_rel is NaN (unknown)
+			mut clamped_rep := build_drift_report_with_idle('clamped', d1, u1, 2, 50,
+				1.0, q_pass)!
+			defer {
+				clamped_rep.destroy()
+			}
+			mut c_clamped := trials.ParetoCandidate{}
+			trials.pareto_candidate_from_report_into(&clamped_rep, mut c_clamped, .net,
+				.mean_ns_per_unit)!
+			unc_fast := trials.Uncertainty{
+				estimate:            0.40
+				lower:               0.35
+				upper:               0.45
+				confidence_level:    0.95
+				method:              .student_t
+				instrumentation_rel: 0.02
+			}
+			mut cands := []trials.ParetoCandidate{cap: 5}
+			unsafe { cands.flags.set(.noslices) }
+			defer {
+				unsafe { cands.free() }
+			}
+			cands << trials.ParetoCandidate{
+				name:                  bench.new_label('dom-tie-lat')!
+				domain:                d1
+				unit:                  u1
+				energy_basis:          .net
+				energy_estimator:      .mean
+				latency_stat:          .mean_ns_per_unit
+				latency_ns:            50.0
+				j_per_unit:            0.80
+				quality:               q_pass
+				is_direct_measurement: true
+			}
+			cands << trials.ParetoCandidate{
+				name:                  bench.new_label('mid')!
+				domain:                d1
+				unit:                  u1
+				energy_basis:          .net
+				energy_estimator:      .mean
+				latency_stat:          .mean_ns_per_unit
+				latency_ns:            120.0
+				j_per_unit:            0.20
+				quality:               q_pass
+				is_direct_measurement: true
+			}
+			cands << c_clamped // lat=1e8 ns/op, j=0.0, NaN instrumentation_rel, student_t CI
+			cands << trials.ParetoCandidate{
+				name:                  bench.new_label('fast')!
+				domain:                d1
+				unit:                  u1
+				energy_basis:          .net
+				energy_estimator:      .mean
+				latency_stat:          .mean_ns_per_unit
+				latency_ns:            50.0
+				j_per_unit:            0.40
+				energy_uncertainty:    unc_fast
+				quality:               q_pass
+				is_direct_measurement: true
+			}
+			cands << trials.ParetoCandidate{
+				name:                  bench.new_label('dom-tie-j')!
+				domain:                d1
+				unit:                  u1
+				energy_basis:          .net
+				energy_estimator:      .mean
+				latency_stat:          .mean_ns_per_unit
+				latency_ns:            200.0
+				j_per_unit:            0.20
+				quality:               q_pass
+				is_direct_measurement: true
+			}
+			mut f := trials.pareto_frontier_2d(cands, trials.ParetoConfig{
+				energy_basis:          .net
+				energy_estimator:      .mean
+				latency_stat:          .mean_ns_per_unit
+				unit:                  u1
+				domain_match_policy:   .require_same_domain
+				required_domain:       d1
+				meter_quality_policy:  .require_direct
+				quality_gate_policy:   .require_passed
+				quality_filter_action: .exclude_ineligible
+				duplicate_policy:      .keep_all
+			})!
+			defer {
+				f.destroy()
+			}
+			p0 := f.point_at(0) or { return error('missing p0') }
+			p2 := f.point_at(2) or { return error('missing p2') }
+			int_out = i64(f.len())
+			int_sec = i64(f.dominated_count)
+			float_out = p0.latency_ns
+			float_sec = p2.j_per_unit
+			bool_out = p0.energy_uncertainty.has_statistical_ci()
+				&& math.abs(p0.energy_uncertainty.lower - 0.35) < 1e-12
+				&& math.abs(p0.energy_uncertainty.upper - 0.45) < 1e-12
+				&& f.all_direct_measurements
+			bool_sec = p2.energy_uncertainty.has_statistical_ci()
+				&& !p2.energy_uncertainty.has_instrumentation_uncertainty()
+				&& math.is_nan(p2.energy_uncertainty.instrumentation_rel)
+			text_out = format_frontier_names(&f)!
+		}
+		'trials_pareto_duplicates' {
+			nz := -0.0
+			mut cands := []trials.ParetoCandidate{cap: 2}
+			unsafe { cands.flags.set(.noslices) }
+			defer {
+				unsafe { cands.free() }
+			}
+			cands << trials.ParetoCandidate{
+				name:                  bench.new_label('dup-a')!
+				domain:                d1
+				unit:                  u1
+				energy_basis:          .net
+				energy_estimator:      .mean
+				latency_stat:          .median_ns_per_unit
+				latency_ns:            nz
+				j_per_unit:            1.0
+				quality:               q_pass
+				is_direct_measurement: true
+			}
+			cands << trials.ParetoCandidate{
+				name:                  bench.new_label('dup-b')!
+				domain:                d1
+				unit:                  u1
+				energy_basis:          .net
+				energy_estimator:      .mean
+				latency_stat:          .median_ns_per_unit
+				latency_ns:            0.0
+				j_per_unit:            1.0
+				quality:               q_pass
+				is_direct_measurement: true
+			}
+			base_cfg := trials.ParetoConfig{
+				energy_basis:          .net
+				energy_estimator:      .mean
+				latency_stat:          .median_ns_per_unit
+				unit:                  u1
+				domain_match_policy:   .require_same_domain
+				required_domain:       d1
+				meter_quality_policy:  .require_direct
+				quality_gate_policy:   .require_passed
+				quality_filter_action: .exclude_ineligible
+				duplicate_policy:      .keep_all
+			}
+			mut fk := trials.pareto_frontier_2d(cands, base_cfg)!
+			defer {
+				fk.destroy()
+			}
+			mut fd := trials.pareto_frontier_2d(cands, trials.ParetoConfig{
+				...base_cfg
+				duplicate_policy: .keep_first_by_index
+			})!
+			defer {
+				fd.destroy()
+			}
+			empty := []trials.ParetoCandidate{}
+			mut fe := trials.pareto_frontier_2d(empty, base_cfg)!
+			defer {
+				fe.destroy()
+			}
+			p0 := fd.point_at(0) or { return error('missing fd p0') }
+			int_out = i64(fk.len())
+			int_sec = i64(fd.len())
+			bool_out = p0.orig_idx == 0 && fd.deduplicated_count == 1
+				&& math.f64_bits(p0.latency_ns) == u64(0)
+			bool_sec = fe.is_valid() && fe.is_empty() && fe.len() == 0
+		}
+		'trials_pareto_quality_filter' {
+			q_low := bench.QualityObservation{
+				checked:       true
+				passed:        true
+				has_digest:    true
+				output_digest: 999
+				has_score:     true
+				score:         0.60
+			}
+			q_hi := bench.QualityObservation{
+				checked:       true
+				passed:        true
+				has_digest:    true
+				output_digest: 777
+				has_score:     true
+				score:         0.95
+			}
+			mut cands := []trials.ParetoCandidate{cap: 3}
+			unsafe { cands.flags.set(.noslices) }
+			defer {
+				unsafe { cands.free() }
+			}
+			cands << trials.ParetoCandidate{
+				name:                  bench.new_label('low-q')!
+				domain:                d1
+				unit:                  u1
+				energy_basis:          .net
+				energy_estimator:      .mean
+				latency_stat:          .mean_ns_per_unit
+				latency_ns:            1.0
+				j_per_unit:            0.01
+				quality:               q_low
+				is_direct_measurement: true
+			}
+			cands << trials.ParetoCandidate{
+				name:                  bench.new_label('ok-fast')!
+				domain:                d1
+				unit:                  u1
+				energy_basis:          .net
+				energy_estimator:      .mean
+				latency_stat:          .mean_ns_per_unit
+				latency_ns:            10.0
+				j_per_unit:            0.50
+				quality:               q_hi
+				is_direct_measurement: true
+			}
+			cands << trials.ParetoCandidate{
+				name:                    bench.new_label('ok-lean')!
+				domain:                  d1
+				unit:                    u1
+				energy_basis:            .net
+				energy_estimator:        .mean
+				latency_stat:            .mean_ns_per_unit
+				latency_ns:              20.0
+				j_per_unit:              0.25
+				quality:                 q_hi
+				has_quality_score_range: true
+				quality_score_max:       0.99
+				is_direct_measurement:   true
+			}
+			mut fm := trials.pareto_frontier_2d(cands, trials.ParetoConfig{
+				energy_basis:          .net
+				energy_estimator:      .mean
+				latency_stat:          .mean_ns_per_unit
+				unit:                  u1
+				domain_match_policy:   .require_same_domain
+				required_domain:       d1
+				meter_quality_policy:  .require_direct
+				quality_gate_policy:   .require_min_score
+				quality_filter_action: .exclude_ineligible
+				min_quality_score:     0.90
+				duplicate_policy:      .keep_all
+			})!
+			defer {
+				fm.destroy()
+			}
+			mut feq := trials.pareto_frontier_2d(cands, trials.ParetoConfig{
+				energy_basis:          .net
+				energy_estimator:      .mean
+				latency_stat:          .mean_ns_per_unit
+				unit:                  u1
+				domain_match_policy:   .require_same_domain
+				required_domain:       d1
+				meter_quality_policy:  .require_direct
+				quality_gate_policy:   .require_equivalent_to_reference
+				quality_filter_action: .exclude_ineligible
+				reference_quality:     q_pass
+				equivalence_policy:    .require_digest_match
+				max_quality_delta:     0.0
+				duplicate_policy:      .keep_all
+			})!
+			defer {
+				feq.destroy()
+			}
+			// Two-sided score tolerance excludes ok-lean because quality_score_max 0.99 > 0.95 + 0.01
+			mut ftol := trials.pareto_frontier_2d(cands, trials.ParetoConfig{
+				energy_basis:          .net
+				energy_estimator:      .mean
+				latency_stat:          .mean_ns_per_unit
+				unit:                  u1
+				domain_match_policy:   .require_same_domain
+				required_domain:       d1
+				meter_quality_policy:  .require_direct
+				quality_gate_policy:   .require_equivalent_to_reference
+				quality_filter_action: .exclude_ineligible
+				reference_quality:     q_hi
+				equivalence_policy:    .require_score_within_tol
+				max_quality_delta:     0.01
+				duplicate_policy:      .keep_all
+			})!
+			defer {
+				ftol.destroy()
+			}
+			p0 := fm.point_at(0) or { return error('missing fm p0') }
+			int_out = i64(fm.len())
+			int_sec = i64(fm.excluded_by_quality)
+			bool_out = p0.name.equals_str('ok-fast')
+			bool_sec = feq.len() == 2 && feq.excluded_by_quality == 1 && ftol.len() == 1
+				&& ftol.excluded_by_quality == 2
+		}
+		'trials_pareto_quality_reject' {
+			q_diff := bench.QualityObservation{
+				checked:       true
+				passed:        true
+				has_digest:    true
+				output_digest: 888
+			}
+			mut cands := []trials.ParetoCandidate{cap: 1}
+			unsafe { cands.flags.set(.noslices) }
+			defer {
+				unsafe { cands.free() }
+			}
+			cands << trials.ParetoCandidate{
+				name:                  bench.new_label('bad-dig')!
+				domain:                d1
+				unit:                  u1
+				energy_basis:          .net
+				energy_estimator:      .mean
+				latency_stat:          .mean_ns_per_unit
+				latency_ns:            10.0
+				j_per_unit:            0.5
+				quality:               q_diff
+				is_direct_measurement: true
+			}
+			if mut f := trials.pareto_frontier_2d(cands, trials.ParetoConfig{
+				energy_basis:          .net
+				energy_estimator:      .mean
+				latency_stat:          .mean_ns_per_unit
+				unit:                  u1
+				domain_match_policy:   .require_same_domain
+				required_domain:       d1
+				meter_quality_policy:  .require_direct
+				quality_gate_policy:   .require_equivalent_to_reference
+				quality_filter_action: .reject_ineligible
+				reference_quality:     q_pass
+				equivalence_policy:    .require_digest_match
+				max_quality_delta:     0.0
+				duplicate_policy:      .keep_all
+			}) {
+				f.destroy()
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+		}
+		'trials_pareto_basis_mismatch' {
+			pcfg := trials.ParetoConfig{
+				energy_basis:          .net
+				energy_estimator:      .mean
+				latency_stat:          .mean_ns_per_unit
+				unit:                  u1
+				domain_match_policy:   .require_same_domain
+				required_domain:       d1
+				meter_quality_policy:  .require_direct
+				quality_gate_policy:   .require_passed
+				quality_filter_action: .exclude_ineligible
+				duplicate_policy:      .keep_all
+			}
+			mut cands := []trials.ParetoCandidate{len: 1, cap: 1}
+			unsafe { cands.flags.set(.noslices) }
+			defer {
+				unsafe { cands.free() }
+			}
+			cands[0] = trials.ParetoCandidate{
+				name:                  bench.new_label('gross-c')!
+				domain:                d1
+				unit:                  u1
+				energy_basis:          .gross
+				energy_estimator:      .mean
+				latency_stat:          .mean_ns_per_unit
+				latency_ns:            10.0
+				j_per_unit:            0.5
+				quality:               q_pass
+				is_direct_measurement: true
+			}
+			if mut f := trials.pareto_frontier_2d(cands, pcfg) {
+				f.destroy()
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			mut companion_ok := true
+			cands[0] = trials.ParetoCandidate{
+				...cands[0]
+				energy_basis:     .net
+				energy_estimator: .median
+			}
+			if mut f := trials.pareto_frontier_2d(cands, pcfg) {
+				f.destroy()
+				companion_ok = false
+			} else {
+				companion_ok = companion_ok && errors.code_of(err) == trials.err_basis_mismatch
+				errors.destroy_error(err)
+			}
+			cands[0] = trials.ParetoCandidate{
+				...cands[0]
+				energy_estimator: .mean
+				unit:             u2
+			}
+			if mut f := trials.pareto_frontier_2d(cands, pcfg) {
+				f.destroy()
+				companion_ok = false
+			} else {
+				companion_ok = companion_ok && errors.code_of(err) == trials.err_unit_mismatch
+				errors.destroy_error(err)
+			}
+			cands[0] = trials.ParetoCandidate{
+				...cands[0]
+				unit:         u1
+				latency_stat: .p99_ns_per_unit
+			}
+			if mut f := trials.pareto_frontier_2d(cands, pcfg) {
+				f.destroy()
+				companion_ok = false
+			} else {
+				companion_ok = companion_ok
+					&& errors.code_of(err) == trials.err_latency_stat_mismatch
+				errors.destroy_error(err)
+			}
+			// Requesting .net from a .none_gross report must also fail closed with err_basis_mismatch
+			mut gross_rep := build_drift_report(d1, u1, 2, 100, q_pass)!
+			defer {
+				gross_rep.destroy()
+			}
+			mut dst_c := trials.ParetoCandidate{}
+			if _ := trials.pareto_candidate_from_report_into(&gross_rep, mut dst_c, .net,
+				.mean_ns_per_unit)
+			{
+				companion_ok = false
+			} else {
+				companion_ok = companion_ok && errors.code_of(err) == trials.err_basis_mismatch
+				errors.destroy_error(err)
+			}
+			bool_out = companion_ok
+		}
+		'trials_pareto_nan_negative' {
+			pcfg := trials.ParetoConfig{
+				energy_basis:          .net
+				energy_estimator:      .mean
+				latency_stat:          .mean_ns_per_unit
+				unit:                  u1
+				domain_match_policy:   .require_same_domain
+				required_domain:       d1
+				meter_quality_policy:  .require_direct
+				quality_gate_policy:   .require_passed
+				quality_filter_action: .exclude_ineligible
+				duplicate_policy:      .keep_all
+			}
+			base_c := trials.ParetoCandidate{
+				name:                  bench.new_label('bad-num')!
+				domain:                d1
+				unit:                  u1
+				energy_basis:          .net
+				energy_estimator:      .mean
+				latency_stat:          .mean_ns_per_unit
+				latency_ns:            10.0
+				j_per_unit:            0.5
+				quality:               q_pass
+				is_direct_measurement: true
+			}
+			mut cands := []trials.ParetoCandidate{len: 1, cap: 1}
+			unsafe { cands.flags.set(.noslices) }
+			defer {
+				unsafe { cands.free() }
+			}
+			cands[0] = trials.ParetoCandidate{
+				...base_c
+				latency_ns: math.nan()
+			}
+			if mut f := trials.pareto_frontier_2d(cands, pcfg) {
+				f.destroy()
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			mut all_bad_rejected := true
+			cands[0] = trials.ParetoCandidate{
+				...base_c
+				j_per_unit: math.inf(1)
+			}
+			if mut f := trials.pareto_frontier_2d(cands, pcfg) {
+				f.destroy()
+				all_bad_rejected = false
+			} else {
+				all_bad_rejected = all_bad_rejected
+					&& errors.code_of(err) == trials.err_invalid_input
+				errors.destroy_error(err)
+			}
+			cands[0] = trials.ParetoCandidate{
+				...base_c
+				latency_ns: -1.0
+			}
+			if mut f := trials.pareto_frontier_2d(cands, pcfg) {
+				f.destroy()
+				all_bad_rejected = false
+			} else {
+				all_bad_rejected = all_bad_rejected
+					&& errors.code_of(err) == trials.err_invalid_input
+				errors.destroy_error(err)
+			}
+			cands[0] = trials.ParetoCandidate{
+				...base_c
+				j_per_unit: -0.1
+			}
+			if mut f := trials.pareto_frontier_2d(cands, pcfg) {
+				f.destroy()
+				all_bad_rejected = false
+			} else {
+				all_bad_rejected = all_bad_rejected
+					&& errors.code_of(err) == trials.err_invalid_input
+				errors.destroy_error(err)
+			}
+			bool_out = all_bad_rejected
+		}
+		'trials_pareto_unset_config' {
+			empty := []trials.ParetoCandidate{}
+			if mut f := trials.pareto_frontier_2d(empty, trials.ParetoConfig{}) {
+				f.destroy()
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			base_cfg := trials.ParetoConfig{
+				energy_basis:          .net
+				energy_estimator:      .mean
+				latency_stat:          .mean_ns_per_unit
+				unit:                  u1
+				domain_match_policy:   .require_same_domain
+				required_domain:       d1
+				meter_quality_policy:  .require_direct
+				quality_gate_policy:   .require_passed
+				quality_filter_action: .exclude_ineligible
+				duplicate_policy:      .keep_all
+			}
+			unset_cfgs := [
+				trials.ParetoConfig{
+					...base_cfg
+					energy_estimator: .unset
+				},
+				trials.ParetoConfig{
+					...base_cfg
+					latency_stat: .unset
+				},
+				trials.ParetoConfig{
+					...base_cfg
+					domain_match_policy: .unset
+				},
+				trials.ParetoConfig{
+					...base_cfg
+					meter_quality_policy: .unset
+				},
+				trials.ParetoConfig{
+					...base_cfg
+					quality_gate_policy: .unset
+				},
+				trials.ParetoConfig{
+					...base_cfg
+					quality_filter_action: .unset
+				},
+				trials.ParetoConfig{
+					...base_cfg
+					duplicate_policy: .unset
+				},
+			]
+			defer {
+				unsafe { unset_cfgs.free() }
+			}
+			mut all_unset_rejected := true
+			for uc in unset_cfgs {
+				if mut f := trials.pareto_frontier_2d(empty, uc) {
+					f.destroy()
+					all_unset_rejected = false
+				} else {
+					all_unset_rejected = all_unset_rejected
+						&& errors.code_of(err) == trials.err_invalid_config
+					errors.destroy_error(err)
+				}
+			}
+			bool_out = all_unset_rejected
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -508,6 +1151,13 @@ fn test_energy_trials_contract() ! {
 		'baseline-compare-quality-mismatch-rejected',
 		'baseline-compare-unit-mismatch-rejected',
 		'baseline-compare-domain-mismatch-rejected',
+		'pareto-frontier-2d-extracts-nondominated-and-preserves-uncertainty',
+		'pareto-frontier-2d-duplicate-policies-and-zero-normalization',
+		'pareto-frontier-2d-quality-filter-excludes-ineligible',
+		'pareto-frontier-2d-quality-reject-mode-fails-closed',
+		'pareto-frontier-2d-basis-and-unit-mismatch-rejected',
+		'pareto-frontier-2d-nan-inf-or-negative-rejected',
+		'pareto-frontier-2d-unset-config-fails-closed',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'energy-trials'

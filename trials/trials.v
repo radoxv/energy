@@ -19,6 +19,7 @@ import math
 pub const max_warmup_runs = 1000
 pub const max_measured_runs = 10_000
 pub const max_idle_runs = 1000
+pub const max_pareto_candidates = 1_000_000
 
 // Local stable error codes for module energy.trials (170100..170199).
 pub const err_invalid_config = 170101
@@ -36,6 +37,8 @@ pub const err_workload_failed = 170112
 pub const err_meter_failed = 170113
 pub const err_analysis_failed = 170114
 pub const err_limit_exceeded = 170115
+pub const err_basis_mismatch = 170116
+pub const err_latency_stat_mismatch = 170117
 pub const err_not_implemented = 170199
 
 // TrialWorkloadFn runs one workload batch and returns the verified functional
@@ -194,6 +197,17 @@ pub:
 	instrumentation_rel f64
 }
 
+// has_statistical_ci reports whether u carries a populated statistical confidence interval.
+pub fn (u Uncertainty) has_statistical_ci() bool {
+	return u.method != .unset
+}
+
+// has_instrumentation_uncertainty reports whether u carries a known finite relative
+// instrumentation uncertainty (false when instrumentation_rel is NaN/unknown).
+pub fn (u Uncertainty) has_instrumentation_uncertainty() bool {
+	return math.is_finite(u.instrumentation_rel) && u.instrumentation_rel >= 0.0
+}
+
 // TrialSample records one measured trial repetition with verified work denominator
 // and quality observation.
 pub struct TrialSample {
@@ -219,6 +233,7 @@ pub:
 	idle_power_watts      f64
 	idle_policy           IdleCalibrationPolicy
 	warmup_runs           int
+	ci_estimator          analysis.EstimatorKind
 	gross_j_per_unit      Uncertainty
 	net_j_per_unit        Uncertainty
 	mean_power_watts      f64
@@ -731,6 +746,7 @@ pub fn run_trial(ctx &bctx.Context, mut meter energy.Meter, cfg TrialConfig) !En
 		idle_power_watts:      idle_watts
 		idle_policy:           cfg.idle_policy
 		warmup_runs:           cfg.warmup_runs
+		ci_estimator:          cfg.ci_estimator
 		gross_j_per_unit:      Uncertainty{
 			estimate:            gross_ci.estimate
 			lower:               gross_ci.lower

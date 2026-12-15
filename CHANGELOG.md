@@ -4,7 +4,37 @@ All notable changes to `radoxv/energy` are documented in this file.
 
 ## [Unreleased]
 
-- No unreleased changes since `0.1.0`.
+- No unreleased changes since `0.2.0`.
+
+## 0.2.0
+
+- Submodule `energy.trials`: added deterministic `O(N log N)` 2D Pareto
+  frontier extraction (`pareto_frontier_2d`) over normalized `(latency_ns,
+  j_per_unit)` point estimates using an iterative bottom-up mergesort on
+  `(latency_ns ASC, j_per_unit ASC, orig_idx ASC)` and a single linear
+  running-minimum scan.
+- Added explicit fail-closed `.unset`-first policies for Pareto analysis
+  (`LatencyStatistic`, `ParetoDuplicatePolicy`, `ParetoQualityGatePolicy`,
+  `ParetoQualityFilterAction`), explicit `energy_estimator` (`analysis.EstimatorKind`)
+  on `EnergyReport`/`ParetoCandidate`/`ParetoConfig`/`ParetoPoint`/`ParetoFrontier`,
+  two-sided repetition score bounds (`has_quality_score_range`, `quality_score_max`),
+  `ParetoConfig.validate()`, `ParetoCandidate.validate()`, owning `ParetoFrontier`
+  with idempotent `destroy()`, `Uncertainty.has_statistical_ci()` /
+  `has_instrumentation_uncertainty()`, and the zero-leak out-parameter bridge
+  `pareto_candidate_from_report_into` (value-preserving with `-0.0` normalized
+  to `+0.0` and unknown `NaN` instrumentation uncertainty preserved as `NaN`;
+  rejecting `.net` extraction from `.none_gross` reports and mixed bases,
+  estimators, latency statistics, or incompatible `FunctionalUnit`s).
+- Added error codes `err_basis_mismatch = 170116`,
+  `err_latency_stat_mismatch = 170117`, and `max_pareto_candidates = 1_000_000`.
+- Added unit, negative, boundary, and independent `O(N^2)` pairwise-dominance
+  differential oracle tests (random grids, run boundaries, tied axes, exact
+  duplicates, `-0.0` vs `+0.0`, and random input permutations), plus 7 new
+  DRIFT cases in `.drift/contracts/energy-trials.toml` (8 contracts / 103
+  cases total).
+- Updated CI `v_deps` pins, enabled `attach_drift_evidence: true` in
+  `.github/workflows/release.yml`, and excluded `.drift/` from source release
+  tarballs built by `tools/package.sh`.
 
 ## 0.1.0
 

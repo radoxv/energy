@@ -17,12 +17,13 @@
 4. **Green CI on Linux & Windows:** confirm `ci / ci-gate` is green on `main`.
 5. **Repository hardening:** apply branch/tag protection, topics, and
    discussions with `tools/harden-github-repo.sh --repo radoxv/energy --ci-check "ci / ci-gate" --topics "vlang,library,gc-none,energy,power,carbon,grid,budget" --discussions`.
-6. **Reproducible source packaging:** run `make package` (which includes
-   `.drift/` contracts and profiles alongside sources, examples, and docs) and
-   verify both inner and outer `SHA256SUMS` manifests under `.build/dist/`.
+6. **Reproducible source packaging:** run `make package` (which packages
+   sources, examples, and docs with zero `.drift/` entries) and verify both
+   inner and outer `SHA256SUMS` manifests under `.build/dist/`.
 7. **Tagged release & SLSA attestation:** push the owner-authorized annotated
-   tag `vX.Y.Z` so `.github/workflows/release.yml` publishes the GitHub Release
-   with verified assets and SLSA provenance attestation.
+   tag `vX.Y.Z` so `.github/workflows/release.yml` (with
+   `attach_drift_evidence: true`) publishes the GitHub Release with verified
+   assets, attached DRIFT evidence, and SLSA provenance attestation.
 8. **Evidence closeout:** verify HEAD release evidence with
    [Assertide](https://github.com/rad-ox/assertide) (`release-closeout.py` with
    `--trust-config`, `--release-tag-proof`, and `gh-attestation`). Never claim
