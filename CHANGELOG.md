@@ -4,7 +4,13 @@ All notable changes to `radoxv/energy` are documented in this file.
 
 ## [Unreleased]
 
-- No unreleased changes since `0.2.0`.
+- No unreleased changes since `0.2.1`.
+
+## 0.2.1
+
+- Aligned `tools/package.sh` with the shared `v-library-release.yml` artifact
+  layout so `.build/dist` emits only `energy-<version>.tar.gz` and
+  `SHA256SUMS` (removing the extra `.tar.gz.sha256` sidecar).
 
 ## 0.2.0
 

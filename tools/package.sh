@@ -108,20 +108,9 @@ fi
     gzip -n -9 < "$release.tar" > "$archive"
     chmod 0644 "$archive"
     gzip -t -- "$archive"
-    sha256sum -- "$archive" > "$archive.sha256"
-    chmod 0644 "$archive.sha256"
-    sha256sum --strict -c "$archive.sha256"
-)
-mv -fT -- "$stage/$archive" "$out/$archive"
-mv -fT -- "$stage/$archive.sha256" "$out/$archive.sha256"
-(
-    cd "$out"
-    rm -f SHA256SUMS.tmp
-    for f in *.tar.gz; do
-        [ -f "$f" ] || continue
-        sha256sum -- "$f" >> SHA256SUMS.tmp
-    done
-    chmod 0644 SHA256SUMS.tmp
-    mv -fT -- SHA256SUMS.tmp SHA256SUMS
+    sha256sum -- "$archive" > SHA256SUMS
+    chmod 0644 SHA256SUMS
     sha256sum --strict -c SHA256SUMS
 )
+mv -fT -- "$stage/$archive" "$out/$archive"
+mv -fT -- "$stage/SHA256SUMS" "$out/SHA256SUMS"
