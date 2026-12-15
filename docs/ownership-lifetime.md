@@ -9,7 +9,7 @@ Boehm GC and `-gc none` with **0 leaks** verified by Linux GCC ASan/LSan/UBSan
 | Module | Zero-Heap Value Types | Owning Types (`destroy()` required under `-gc none`) |
 | --- | --- | --- |
 | `energy` | `Tag`, `Energy`, `Power`, `Domain`, `CounterSpec`, `RawCounterSample`, `Reading`, `EnergySample`, `ScopeTotal`, `Meter` | `MeasureScope` |
-| `energy.trials` | `Uncertainty`, `TrialSample`, `EnergyComparison` | `EnergyReport`, `EnergyBaseline` |
+| `energy.trials` | `Uncertainty`, `TrialSample`, `EnergyComparison`, `ParetoCandidate`, `ParetoConfig`, `ParetoPoint` | `EnergyReport`, `EnergyBaseline`, `ParetoFrontier` |
 | `energy.budget` | `ThermalState`, `QualityFloor`, `Estimate`, `EnergyLimit`, `SettlementReport`, `BudgetSnapshot` | `EnergyBudget`, `Reservation` (`settle()`, `release()`, or `close()`) |
 | `energy.carbon` | `TimeWindow`, `Intensity`, `OperationalEmissions`, `EmbodiedAllocation`, `SciReport`, `IntensityStats` (output structs store inline `energy.Tag`; input structs `Region`/`IntensityConfig`/`EmbodiedSpec`/`SciConfig` borrow `string`) | None |
 | `energy.power` | `PowerCap`, `ThermalSensor`, `FrequencyPolicy`, `DeviceStatus`, `PowerCapReceipt` | `PowerController` (owns cloned `required_scope` string) |
@@ -45,7 +45,10 @@ Boehm GC and `-gc none` with **0 leaks** verified by Linux GCC ASan/LSan/UBSan
    parameter (caller guarantees `user_data` outlives the controller/call).
 7. **Compiler baseline traps avoided:**
    - Avoid `&T` methods returning `!R` containing owning slices/pointers
-     (`schedule.plan_batch_lp` is a free function taking `Planner` by value).
+     (`schedule.plan_batch_lp` is a free function taking `Planner` by value),
+     and use out-parameter extraction (`trials.pareto_candidate_from_report_into`)
+     so V 0.5.3 escape analysis never heap-promotes `&EnergyReport` when callers
+     append extracted candidates to `[]ParetoCandidate` under `-gc none`.
    - No `vlib/log` (`vlang/v#33871`), no `os.stat` (`vlang/v#33522`), no
      `os.mmap_open` (`vlang/v#33659`), and no narrow-result inline unwraps that
      leak under `-gc none` (`vlang/v#33658`).

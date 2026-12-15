@@ -77,12 +77,6 @@ else
             if [ -d docs ]; then
                 cp -r -- docs "$payload/docs"
             fi
-            if [ -d .drift ]; then
-                mkdir -p -- "$payload/.drift"
-                [ -f .drift/config.toml ] && cp -- .drift/config.toml "$payload/.drift/"
-                [ -d .drift/profiles ] && cp -r -- .drift/profiles "$payload/.drift/profiles"
-                [ -d .drift/contracts ] && cp -r -- .drift/contracts "$payload/.drift/contracts"
-            fi
         elif [ -d "$name" ]; then
             find "$name" examples -type f -name '*.v' ! -name '*_test.v' -exec cp --parents -t "$payload" -- {} +
             if [ -d docs ]; then

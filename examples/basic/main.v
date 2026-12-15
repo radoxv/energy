@@ -202,6 +202,30 @@ fn run_demo() ! {
 	defer {
 		report.destroy()
 	}
+	mut pareto_cand := trials.ParetoCandidate{}
+	trials.pareto_candidate_from_report_into(&report, mut pareto_cand, .net, .mean_ns_per_unit)!
+	mut pareto_cands := []trials.ParetoCandidate{cap: 1}
+	unsafe { pareto_cands.flags.set(.noslices) }
+	defer {
+		unsafe { pareto_cands.free() }
+	}
+	pareto_cands << pareto_cand
+	mut frontier := trials.pareto_frontier_2d(pareto_cands, trials.ParetoConfig{
+		energy_basis:          .net
+		energy_estimator:      .mean
+		latency_stat:          .mean_ns_per_unit
+		unit:                  unit
+		domain_match_policy:   .require_same_domain
+		required_domain:       pkg
+		meter_quality_policy:  .require_direct
+		quality_gate_policy:   .require_passed
+		quality_filter_action: .exclude_ineligible
+		duplicate_policy:      .keep_all
+	})!
+	defer {
+		frontier.destroy()
+	}
+	assert frontier.len() == 1
 
 	// 3. energy.budget
 	mut eb := budget.new_budget(budget.BudgetConfig{

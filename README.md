@@ -132,7 +132,7 @@ power caps, carbon-aware scheduling, and grid dispatch (verified leak-free with
 | Module | Import | Summary |
 | :--- | :--- | :--- |
 | [Energy](docs/modules/energy.md) | `import energy` | Wrap-aware `Meter`, differential `EnergySample`, non-overlapping `MeasureScope` |
-| [Trials](docs/modules/trials.md) | `import energy.trials` | Quality-equivalent energy benchmarking over `radoxv/bench` |
+| [Trials](docs/modules/trials.md) | `import energy.trials` | Quality-equivalent energy benchmarking and 2D Pareto frontier extraction over `radoxv/bench` |
 | [Budget](docs/modules/budget.md) | `import energy.budget` | Cooperative microjoule estimates, `settle()` measurements, and overshoot ledgers |
 | [Carbon](docs/modules/carbon.md) | `import energy.carbon` | Freshness-checked grid `Intensity` and GSF `SciReport` accounting |
 | [Power](docs/modules/power.md) | `import energy.power` | `.read_only` vs capability-gated `.authorized_write` power/DVFS caps with rollback |
@@ -156,8 +156,8 @@ power caps, carbon-aware scheduling, and grid dispatch (verified leak-free with
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (8 contracts / 96
-cases, all owner-approved).
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (8 contracts / 103
+cases).
 
 ```sh
 V_C_ERROR_BUG_REPORT_DISABLED=1 make check   # full local verification gate

@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "energy-trials"
-intent = "Verify module energy.trials (V6 energy.bench P1): warmup/idle calibration with concrete J/unit output, unset policy and invalid CI config rejection, zero denominator, quality failure, direct-meter policy, context cancellation, and quality/unit/domain-equivalent baseline comparisons rejecting unchecked or higher_is_better configs."
+intent = "Verify module energy.trials (V6 energy.bench P1): warmup/idle calibration with concrete J/unit output, unset policy and invalid CI config rejection, zero denominator, quality failure, direct-meter policy, context cancellation, quality/unit/domain-equivalent baseline comparisons rejecting unchecked or higher_is_better configs, and O(N log N) 2D Pareto frontier extraction with explicit duplicate policy, quality filtering, basis/unit/stat fail-closed checks, and separate Uncertainty preservation."
 
 [use]
 profile = "energy-api@1"
@@ -116,6 +116,77 @@ when.operation = "trials_compare_domain_mismatch"
 then.ok = false
 then.error_code = "170110"
 then.category = "invalid_input"
+
+[cases.pareto-frontier-2d-extracts-nondominated-and-preserves-uncertainty]
+at = ["unit"]
+writes = []
+when.operation = "trials_pareto_basic"
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.int_secondary = 2
+then.float_output = 50.0
+then.float_secondary = 0.0
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "fast,mid,clamped"
+
+[cases.pareto-frontier-2d-duplicate-policies-and-zero-normalization]
+at = ["unit"]
+writes = []
+when.operation = "trials_pareto_duplicates"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 1
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.pareto-frontier-2d-quality-filter-excludes-ineligible]
+at = ["unit"]
+writes = []
+when.operation = "trials_pareto_quality_filter"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 1
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.pareto-frontier-2d-quality-reject-mode-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "trials_pareto_quality_reject"
+then.ok = false
+then.error_code = "170108"
+then.category = "conflict"
+
+[cases.pareto-frontier-2d-basis-and-unit-mismatch-rejected]
+at = ["unit"]
+writes = []
+when.operation = "trials_pareto_basis_mismatch"
+then.ok = false
+then.error_code = "170116"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.pareto-frontier-2d-nan-inf-or-negative-rejected]
+at = ["unit"]
+writes = []
+when.operation = "trials_pareto_nan_negative"
+then.ok = false
+then.error_code = "170103"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.pareto-frontier-2d-unset-config-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "trials_pareto_unset_config"
+then.ok = false
+then.error_code = "170101"
+then.category = "invalid_input"
+then.bool_output = true
 
 [approval]
 behavior_ref = "dr2b:04ac452825b1"

@@ -16,7 +16,7 @@ import sync.stdatomic
 import time
 
 // version is the current library release version matching v.mod.
-pub const version = '0.1.0'
+pub const version = '0.2.0'
 
 // joules_per_kwh is the exact SI conversion factor from kilowatt-hours to joules (3.6e6 J/kWh).
 pub const joules_per_kwh = 3_600_000.0

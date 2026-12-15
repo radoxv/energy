@@ -18,7 +18,7 @@ Windows cross-check, and DRIFT behavioural contracts.
 | Manual memory sanitizers | `make lsan` | Every `*_test.v` (compiled with `-skip-running`) and `examples/*/main.v` under `-gc none` + GCC ASan/LSan/UBSan (**0 leaks**) |
 | Static policy linter | `make lint` | `vlint check-config` and `vlint --fail-on-warn --check-suppressions` (**0 diagnostics**) |
 | Bridge provenance | `make bridge-provenance` | `sha256sum -c tools/drift/bridges/drift_v/PROVENANCE.sha256` |
-| DRIFT contracts | `make drift-check`, `make drift-sweep`, `make drift-gate` | Schema/policy validation, complete `bind.code` coverage, fresh `-gc none` bridge execution + mutant kill gate across all 8 contracts / 96 cases |
+| DRIFT contracts | `make drift-check`, `make drift-sweep`, `make drift-gate` | Schema/policy validation, complete `bind.code` coverage, fresh `-gc none` bridge execution + mutant kill gate across all 8 contracts / 103 cases |
 | Windows cross-check | `v -os windows -check` / CI `windows-latest` | Cross-platform portability (zero POSIX-only leaks) |
 
 ## 2. Test Taxonomy
@@ -31,7 +31,7 @@ Windows cross-check, and DRIFT behavioural contracts.
    pinned-seed property suites verified against independent reference oracles
    listed in [`docs/laws.md`](laws.md) (never sharing internal SUT predicates).
 3. **DRIFT bridge tests (`tools/drift/tests/energy_*_drift_test.v`):** execute
-   all 96 declared contract cases and contract mutants against the real SUT
+   all 103 declared contract cases and contract mutants against the real SUT
    under `-W -gc none`. Dev-only bridge code under `tools/drift/` is excluded
    from production `vlint` and `lsan` claims.
 4. **Opt-in Countergreen test-adequacy replay (`make countergreen`):** run with
