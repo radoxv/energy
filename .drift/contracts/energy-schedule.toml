@@ -189,7 +189,7 @@ then.bool_output = true
 then.bool_secondary = true
 
 [approval]
-behavior_ref = "dr2b:40c29f44fb6d"
+behavior_ref = "dr2b:d2547b60dd7c"
 assurance_ref = "dr2a:e3d58b6cb317"
 by = "Lukasz Radkiewicz"
-at = 2026-12-12T19:26:51Z
+at = 2026-12-16T15:06:38Z
