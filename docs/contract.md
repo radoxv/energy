@@ -10,7 +10,7 @@ behavioural contract source for `radoxv/energy`. Documentation (`README.md`,
 - Typed domain profile: [`.drift/profiles/energy-api@1.toml`](../.drift/profiles/energy-api@1.toml).
 - Vendored V test bridge: `tools/drift/bridges/drift_v/` verified by `PROVENANCE.sha256` (`make bridge-provenance`).
 - Bridge test drivers: `tools/drift/tests/energy_*_drift_test.v` (dev-only; never imported by production modules).
-- **8 contracts / 103 cases** (explicit `scope.indirect = "none"`, verified by `drift check .drift`, `drift sweep .drift/contracts --root . --json`, and `make drift-gate`).
+- **8 contracts / 110 cases** (explicit `scope.indirect = "none"`, verified by `drift check .drift`, `drift sweep .drift/contracts --root . --json`, and `make drift-gate`).
 
 ## 2. Contract Registry
 
@@ -21,7 +21,7 @@ behavioural contract source for `radoxv/energy`. Documentation (`README.md`,
 | `energy-budget` | `.drift/contracts/energy-budget.toml` | `energy.budget` | `budget/*.v` | 12 |
 | `energy-carbon` | `.drift/contracts/energy-carbon.toml` | `energy.carbon` | `carbon/*.v` | 12 |
 | `energy-power` | `.drift/contracts/energy-power.toml` | `energy.power` | `power/*.v` | 12 |
-| `energy-schedule` | `.drift/contracts/energy-schedule.toml` | `energy.schedule` | `schedule/*.v` | 12 |
+| `energy-schedule` | `.drift/contracts/energy-schedule.toml` | `energy.schedule` | `schedule/*.v` | 19 |
 | `energy-grid` | `.drift/contracts/energy-grid.toml` | `energy.grid` | `grid/*.v` | 12 |
 | `energy-embedded-power` | `.drift/contracts/energy-embedded-power.toml` | `energy.embedded_power` (V6 `embedded.power`) | `embedded_power/*.v` | 12 |
 

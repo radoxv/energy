@@ -403,6 +403,35 @@ fn run_demo() ! {
 		baseline_quality_score: 0.99
 		max_deferral_sec:       3600
 	}, &fc, t0)!
+	mut batch_jobs := []schedule.FlexibleJob{cap: 1}
+	unsafe { batch_jobs.flags.set(.noslices) }
+	defer {
+		unsafe { batch_jobs.free() }
+	}
+	batch_jobs << schedule.FlexibleJob{
+		job_id:                 2
+		flexibility:            .interruptible_slots
+		earliest_start_sec:     1_700_000_000
+		deadline_sec:           1_700_007_200
+		duration_sec:           3600
+		energy_kwh:             5.0
+		power_kw:               5.0
+		min_quality_score:      0.9
+		baseline_quality_score: 0.99
+		max_deferral_sec:       3600
+	}
+	mut flow_sched := schedule.plan_batch_flow(&ctx, planner, batch_jobs, &fc, t0, schedule.BatchFlowConfig{
+		max_jobs:             16
+		max_subintervals:     64
+		max_edges:            512
+		max_augmentations:    1000
+		conservation_tol_kwh: 1e-6
+		optimality_check:     .primal_and_dual
+	})!
+	defer {
+		flow_sched.destroy()
+	}
+	assert flow_sched.allocation_count() >= 1
 
 	// 7. energy.grid (simulated LP dispatch + separated authorize_dispatch / run_dispatch)
 	ts_sample := telemetry.new_sample(1, 1, 1, t0, units.new_quantity(2500.0, units.unit_watt())!,

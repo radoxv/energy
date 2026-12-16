@@ -24,7 +24,7 @@ meter/generation-bound `Reading`s, differential `measure_delta`, and an
 
 ## 2. Public Types & Constants
 
-- `pub const version = '0.2.1'`
+- `pub const version = '0.3.0'`
 - `pub const joules_per_kwh = 3_600_000.0`
 - `pub const max_tag_len = 32`
 - **Error codes:** `err_invalid_config = 170001`, `err_uninitialized = 170002`,
