@@ -4,7 +4,41 @@ All notable changes to `radoxv/energy` are documented in this file.
 
 ## [Unreleased]
 
-- No unreleased changes since `0.2.1`.
+- No unreleased changes since `0.3.0`.
+
+## 0.3.0
+
+- Submodule `energy.schedule`: accelerated `Planner.choose` sliding-window
+  cost/carbon evaluation with `O(S)` prefix-sum integrals, first-impediment
+  pointers (`next_gap`, `next_miss`, `next_low`), zero-sort `O(S)` two-stream
+  candidate merging, `O(log S)` binary-search window edges, lazy
+  subtraction-free segment-tree fallback on floating-point cancellation, and
+  exact direct recomputation on near-optimal candidates — preserving 100%
+  bit-exact `ScheduleDecision`, observable error precedence (`gap` ->
+  `err_invalid_forecast` -> `capacity`), and deterministic tie-breaking while
+  replacing `O(S^2)` insertion sort in `sort_i64_asc` with `O(S log S)`
+  in-place heapsort and raising `max_forecast_slots` to `16_384`.
+- Submodule `energy.schedule`: preserved `plan_batch_lp` unchanged as reference
+  and added opt-in specialized bipartite min-cost flow batch solvers
+  (`plan_batch_flow` and `plan_batch_flow_piecewise`) over breakpoint-aligned
+  `(jobs -> sub-intervals -> sink)` CSR networks supporting linear slot tariffs
+  and convex piecewise-linear marginal `TariffTranche` blocks via cost-tiered
+  incremental max-flow (direct 3-hop pushes + Dinic blocking flows executing an
+  exact successive-shortest-augmenting-path sequence over zero-cost internal
+  arcs) with Neumaier-compensated conservation verification and an exact
+  single-pass `O(V + E)` BFS reduced-cost dual potential certificate over all
+  positive residuals (`FlowOptimalityCheck`, `BatchFlowConfig`, `TariffTranche`,
+  `max_flow_jobs = 512`, `max_flow_subintervals = 4096`,
+  `max_flow_edges = 131_072`, `max_tariff_tranches_per_slot = 16`).
+- Added unit, negative, boundary, adversarial numerical regression, and
+  independent differential-oracle law tests (guaranteed-feasible bit-exact
+  `Planner.choose` parity across non-uniform tariffs at `T = 64, 512, 4096`,
+  subnormal underflow guard, `max_forecast_slots` boundary, 200 randomized
+  feasible/infeasible `plan_batch_flow` vs `plan_batch_lp` parity cases within
+  `<= 1e-9`, 25 randomized breakpoint-aligned mixed linear+piecewise LP oracle
+  cases, dual verifier negative control, and beyond-LP scaling verification),
+  plus 7 new DRIFT cases in `.drift/contracts/energy-schedule.toml` (8
+  contracts / 110 cases total).
 
 ## 0.2.1
 

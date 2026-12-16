@@ -13,7 +13,7 @@ Boehm GC and `-gc none` with **0 leaks** verified by Linux GCC ASan/LSan/UBSan
 | `energy.budget` | `ThermalState`, `QualityFloor`, `Estimate`, `EnergyLimit`, `SettlementReport`, `BudgetSnapshot` | `EnergyBudget`, `Reservation` (`settle()`, `release()`, or `close()`) |
 | `energy.carbon` | `TimeWindow`, `Intensity`, `OperationalEmissions`, `EmbodiedAllocation`, `SciReport`, `IntensityStats` (output structs store inline `energy.Tag`; input structs `Region`/`IntensityConfig`/`EmbodiedSpec`/`SciConfig` borrow `string`) | None |
 | `energy.power` | `PowerCap`, `ThermalSensor`, `FrequencyPolicy`, `DeviceStatus`, `PowerCapReceipt` | `PowerController` (owns cloned `required_scope` string) |
-| `energy.schedule` | `ForecastSlot`, `FlexibleJob`, `CostModel`, `SchedulePolicy`, `ScheduleDecision`, `SlotAllocation`, `Planner` | `Forecast`, `BatchSchedule` |
+| `energy.schedule` | `ForecastSlot`, `FlexibleJob`, `CostModel`, `SchedulePolicy`, `ScheduleDecision`, `SlotAllocation`, `TariffTranche`, `BatchFlowConfig`, `Planner` | `Forecast`, `BatchSchedule` |
 | `energy.grid` | `MeterReading`, `StorageState`, `GridConstraints`, `DispatchInterval`, `LoadAllocation`, `DispatchPermit`, `DispatchReceipt` | `Load`, `Tariff`, `GridForecast`, `DispatchPlan`, `DispatchAuthority` |
 | `energy.embedded_power` | `BatteryState`, `SleepTransitionRule`, `WakeEvent` | `DevicePower` (owns cloned `embedded.board.Board` and transitions slice) |
 

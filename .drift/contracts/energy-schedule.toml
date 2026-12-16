@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "energy-schedule"
-intent = "Verify module energy.schedule: unset policy fail-closed, inflexible immediate jobs never deferred, deferrable jobs pick lower-carbon feasible slots preserving accounting_method, stale vs future forecast precedence, uncertainty-robust pricing, min_savings_ratio baseline preservation, capacity/deadline/power-energy consistency enforcement, and bounded LP batch energy conservation with numeric residuals."
+intent = "Verify module energy.schedule: unset policy fail-closed, inflexible immediate jobs never deferred, deferrable jobs pick lower-carbon feasible slots preserving accounting_method, stale vs future forecast precedence, uncertainty-robust pricing, min_savings_ratio baseline preservation, capacity/deadline/power-energy consistency enforcement, cumulative-integral binary-search window impediment precedence and cancellation safety, bounded LP batch energy conservation, and opt-in bipartite min-cost flow batch allocation with linear and convex piecewise-linear tariffs."
 
 [use]
 profile = "energy-api@1"
@@ -118,6 +118,73 @@ when.operation = "schedule_batch_lp_conservation"
 then.ok = true
 then.error_code = ""
 then.float_output = 1000.0
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.schedule-window-impediment-precedence-preserved]
+at = ["unit"]
+writes = []
+when.operation = "schedule_window_precedence"
+then.ok = true
+then.error_code = ""
+then.int_output = 1700001800
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.schedule-batch-flow-unset-config-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "schedule_batch_flow_unset_config"
+then.ok = false
+then.error_code = "170501"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.schedule-batch-flow-rejects-non-interruptible-and-duplicates]
+at = ["unit"]
+writes = []
+when.operation = "schedule_batch_flow_invalid_jobs"
+then.ok = false
+then.error_code = "170503"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.schedule-batch-flow-matches-lp-with-dual-optimality]
+at = ["unit"]
+writes = []
+when.operation = "schedule_batch_flow_lp_parity"
+then.ok = true
+then.error_code = ""
+then.float_output = 1000.0
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.schedule-batch-flow-infeasible-capacity-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "schedule_batch_flow_infeasible"
+then.ok = false
+then.error_code = "170507"
+then.category = "conflict"
+
+[cases.schedule-batch-flow-piecewise-convex-tariff-and-nonconvex-reject]
+at = ["unit"]
+writes = []
+when.operation = "schedule_batch_flow_piecewise"
+then.ok = true
+then.error_code = ""
+then.float_output = 110.0
+then.float_secondary = 2800.0
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.schedule-batch-flow-scales-beyond-lp-bounds]
+at = ["unit"]
+writes = []
+when.operation = "schedule_batch_flow_scale_beyond_lp"
+then.ok = true
+then.error_code = ""
+then.int_output = 80
 then.bool_output = true
 then.bool_secondary = true
 

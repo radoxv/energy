@@ -2,7 +2,9 @@
 // scheduling carrying carbon.AccountingMethod and carbon.Region provenance,
 // strict non-deferral of inflexible jobs, explicit stale-forecast fallback
 // precedence, uncertainty-robust slot pricing, baseline savings thresholds,
-// and bounded linalg.optimize LP batch energy allocation.
+// cumulative-integral binary-search window evaluation, bounded linalg.optimize
+// LP batch energy allocation, and an opt-in specialized bipartite min-cost flow
+// solver for divisible loads with linear or convex piecewise-linear tariffs.
 module schedule
 
 import base.clock
@@ -14,8 +16,9 @@ import linalg.optimize
 import math
 import tasks.schedule as tsched
 
-// Explicit upper bounds preventing unbounded LP tableau allocations in linalg.optimize.
-pub const max_forecast_slots = 512
+// Explicit upper bounds preventing unbounded allocations across forecast indexing
+// and linalg.optimize LP tableaus.
+pub const max_forecast_slots = 16_384
 pub const max_batch_jobs = 64
 pub const max_lp_variables = 2048
 pub const max_lp_constraints = 2048
@@ -482,7 +485,7 @@ fn compute_latest_start(job FlexibleJob) i64 {
 	return i64(u64(job.earliest_start_sec) + span)
 }
 
-fn sort_i64_asc(mut a []i64) {
+fn sort_i64_insertion(mut a []i64) {
 	for i := 1; i < a.len; i++ {
 		key := a[i]
 		mut j := i - 1
@@ -494,6 +497,55 @@ fn sort_i64_asc(mut a []i64) {
 	}
 }
 
+fn sift_down_i64(mut a []i64, start int, limit int) {
+	mut root := start
+	for {
+		left := root * 2 + 1
+		if left >= limit {
+			break
+		}
+		mut swap_idx := root
+		if a[swap_idx] < a[left] {
+			swap_idx = left
+		}
+		right := left + 1
+		if right < limit && a[swap_idx] < a[right] {
+			swap_idx = right
+		}
+		if swap_idx == root {
+			break
+		}
+		tmp := a[root]
+		a[root] = a[swap_idx]
+		a[swap_idx] = tmp
+		root = swap_idx
+	}
+}
+
+fn sort_i64_asc(mut a []i64) {
+	n := a.len
+	if n <= 24 {
+		sort_i64_insertion(mut a)
+		return
+	}
+	mut start := (n - 2) / 2
+	for {
+		sift_down_i64(mut a, start, n)
+		if start == 0 {
+			break
+		}
+		start--
+	}
+	mut end := n - 1
+	for end > 0 {
+		tmp := a[end]
+		a[end] = a[0]
+		a[0] = tmp
+		sift_down_i64(mut a, 0, end)
+		end--
+	}
+}
+
 fn effective_intensity(slot ForecastSlot, policy UncertaintyPolicy) f64 {
 	return match policy {
 		.expected_mean { slot.gco2e_per_kwh }
@@ -502,23 +554,46 @@ fn effective_intensity(slot ForecastSlot, policy UncertaintyPolicy) f64 {
 	}
 }
 
-fn evaluate_window(p Planner, job FlexibleJob, forecast &Forecast, start_sec i64) !WindowEval {
-	latest_start := compute_latest_start(job)
-	if start_sec < job.earliest_start_sec || start_sec > latest_start {
-		return WindowEval{
-			feasible: false
+// upper_bound_slot_end_gt returns the smallest index i in [start_lo..slots.len]
+// such that slots[i].end_sec > t.
+fn upper_bound_slot_end_gt(slots []ForecastSlot, start_lo int, t i64) int {
+	mut lo := start_lo
+	mut hi := slots.len
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if slots[mid].end_sec <= t {
+			lo = mid + 1
+		} else {
+			hi = mid
 		}
 	}
+	return lo
+}
+
+// lower_bound_slot_end_ge returns the smallest index i in [start_lo..slots.len]
+// such that slots[i].end_sec >= t.
+fn lower_bound_slot_end_ge(slots []ForecastSlot, start_lo int, t i64) int {
+	mut lo := start_lo
+	mut hi := slots.len
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if slots[mid].end_sec < t {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
+fn evaluate_window_from(p Planner, job FlexibleJob, forecast &Forecast, start_sec i64, first int) !WindowEval {
 	end_sec := i64(u64(start_sec) + u64(job.duration_sec))
 	mut cursor := start_sec
 	mut raw_carbon := 0.0
 	mut eff_carbon := 0.0
 	mut tariff_cost := 0.0
-	for i := 0; i < forecast.slots.len; i++ {
+	for i := first; i < forecast.slots.len; i++ {
 		slot := forecast.slots[i]
-		if slot.end_sec <= cursor {
-			continue
-		}
 		if slot.start_sec > cursor {
 			return WindowEval{
 				feasible: false
@@ -567,8 +642,84 @@ fn evaluate_window(p Planner, job FlexibleJob, forecast &Forecast, start_sec i64
 	}
 }
 
+fn evaluate_window(p Planner, job FlexibleJob, forecast &Forecast, start_sec i64) !WindowEval {
+	latest_start := compute_latest_start(job)
+	if start_sec < job.earliest_start_sec || start_sec > latest_start {
+		return WindowEval{
+			feasible: false
+		}
+	}
+	first := upper_bound_slot_end_gt(forecast.slots, 0, start_sec)
+	if first >= forecast.slots.len {
+		return WindowEval{
+			feasible: false
+		}
+	}
+	return evaluate_window_from(p, job, forecast, start_sec, first)
+}
+
+struct SlotWindowMeta {
+	next_gap    int
+	next_miss   int
+	next_low    int
+	uniform_end int
+mut:
+	pref_w f64
+}
+
+struct NearWindowCandidate {
+	cand     i64
+	first    int
+	last     int
+	dt_first u64
+	dt_last  u64
+	cost_lb  f64
+}
+
+fn build_window_seg_tree(p Planner, job FlexibleJob, slots []ForecastSlot) []f64 {
+	n := slots.len
+	inv_dur := f64(job.duration_sec)
+	mut tree := []f64{len: n * 2, init: 0.0}
+	unsafe { tree.flags.set(.noslices) }
+	for i := 0; i < n; i++ {
+		s := slots[i]
+		dt := u64(s.end_sec) - u64(s.start_sec)
+		e_sub := job.energy_kwh * (f64(dt) / inv_dur)
+		eff_c := e_sub * effective_intensity(s, p.cost.uncertainty_policy)
+		tar_c := if s.has_price { e_sub * s.price_per_kwh } else { 0.0 }
+		tree[n + i] = p.cost.carbon_weight * eff_c + p.cost.energy_cost_weight * tar_c
+	}
+	for i := n - 1; i > 0; i-- {
+		tree[i] = tree[i * 2] + tree[i * 2 + 1]
+	}
+	return tree
+}
+
+fn query_window_seg_tree(tree []f64, n int, l int, r int) f64 {
+	mut a := l + n
+	mut b := r + n
+	mut s := 0.0
+	for a < b {
+		if a % 2 == 1 {
+			s += tree[a]
+			a++
+		}
+		if b % 2 == 1 {
+			b--
+			s += tree[b]
+		}
+		a /= 2
+		b /= 2
+	}
+	return s
+}
+
 // choose selects a feasible execution window for job against forecast as of as_of.
 // Stale forecast policy is evaluated first; .inflexible_immediate jobs are never deferred.
+// Uses O(S) prefix-sum integrals, first-impediment pointers (preserving exact gap ->
+// missing-price -> capacity error precedence), O(log S) binary-search window edges,
+// lazy segment-tree fallback on floating-point cancellation, and exact direct
+// recomputation on near-optimal candidates for bit-exact ScheduleDecision parity.
 pub fn (p Planner) choose(ctx &bctx.Context, job FlexibleJob, forecast &Forecast, as_of clock.Timestamp) !ScheduleDecision {
 	if !p.valid {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized planner')
@@ -625,60 +776,328 @@ pub fn (p Planner) choose(ctx &bctx.Context, job FlexibleJob, forecast &Forecast
 		}
 	}
 
+	n := forecast.slots.len
 	latest_start := compute_latest_start(job)
-	mut candidates := []i64{cap: forecast.slots.len * 2 + 2}
-	unsafe { candidates.flags.set(.noslices) }
+
+	// Build single cache-compact array of impediment pointers, uniform runs, and prefix integrals.
+	mut meta := []SlotWindowMeta{len: n + 1, init: SlotWindowMeta{
+		next_gap:    n
+		next_miss:   n
+		next_low:    n
+		uniform_end: n
+		pref_w:      0.0
+	}}
+	unsafe { meta.flags.set(.noslices) }
 	defer {
-		unsafe { candidates.free() }
+		unsafe { meta.free() }
 	}
-	candidates << job.earliest_start_sec
-	for i := 0; i < forecast.slots.len; i++ {
-		slot := forecast.slots[i]
-		if slot.start_sec >= job.earliest_start_sec && slot.start_sec <= latest_start {
-			candidates << slot.start_sec
-		}
-		if slot.end_sec > job.earliest_start_sec
-			&& u64(slot.end_sec) - u64(job.earliest_start_sec) >= u64(job.duration_sec) {
-			end_aligned := i64(u64(slot.end_sec) - u64(job.duration_sec))
-			if end_aligned <= latest_start {
-				candidates << end_aligned
+
+	need_price := p.cost.energy_cost_weight > 0.0
+	for i := n - 1; i >= 0; i-- {
+		s := forecast.slots[i]
+		is_gap := i > 0 && s.start_sec > forecast.slots[i - 1].end_sec
+		ng := if is_gap { i } else { meta[i + 1].next_gap }
+		nm := if need_price && !s.has_price { i } else { meta[i + 1].next_miss }
+		nl := if s.available_capacity_kw < job.power_kw { i } else { meta[i + 1].next_low }
+		mut ue := i
+		if i + 1 < n {
+			nx := forecast.slots[i + 1]
+			dt0 := u64(s.end_sec) - u64(s.start_sec)
+			dt1 := u64(nx.end_sec) - u64(nx.start_sec)
+			if s.end_sec == nx.start_sec && dt0 == dt1 && s.gco2e_per_kwh == nx.gco2e_per_kwh
+				&& s.uncertainty_rel == nx.uncertainty_rel && s.has_price == nx.has_price
+				&& (!s.has_price || s.price_per_kwh == nx.price_per_kwh) {
+				ue = meta[i + 1].uniform_end
 			}
 		}
+		meta[i] = SlotWindowMeta{
+			next_gap:    ng
+			next_miss:   nm
+			next_low:    nl
+			uniform_end: ue
+			pref_w:      0.0
+		}
 	}
-	candidates << latest_start
-	sort_i64_asc(mut candidates)
+
+	inv_dur := f64(job.duration_sec)
+	mut sum_eff_all := 0.0
+	mut sum_tar_all := 0.0
+	mut use_fast_integral := job.energy_kwh >= 1e-290
+		&& (p.cost.carbon_weight == 0.0 || p.cost.carbon_weight >= 1e-290)
+		&& (p.cost.energy_cost_weight == 0.0 || p.cost.energy_cost_weight >= 1e-290)
+	mut running_w := 0.0
+	for i := 0; i < n; i++ {
+		s := forecast.slots[i]
+		dt := u64(s.end_sec) - u64(s.start_sec)
+		e_sub := job.energy_kwh * (f64(dt) / inv_dur)
+		eff_c := e_sub * effective_intensity(s, p.cost.uncertainty_policy)
+		tar_c := if s.has_price { e_sub * s.price_per_kwh } else { 0.0 }
+		wc := p.cost.carbon_weight * eff_c + p.cost.energy_cost_weight * tar_c
+		sum_eff_all += eff_c
+		sum_tar_all += tar_c
+		if !math.is_finite(eff_c) || !math.is_finite(tar_c) || !math.is_finite(wc)
+			|| (eff_c > 0.0 && eff_c < 1e-290) || (tar_c > 0.0 && tar_c < 1e-290)
+			|| (wc > 0.0 && wc < 1e-290) {
+			use_fast_integral = false
+		}
+		running_w += wc
+		meta[i + 1].pref_w = running_w
+	}
+	if !math.is_finite(sum_eff_all) || !math.is_finite(sum_tar_all) || !math.is_finite(running_w)
+		|| sum_eff_all > 1e305 || sum_tar_all > 1e305 || running_w > 1e305 {
+		use_fast_integral = false
+	}
+
+	mut tree_w := []f64{}
+	defer {
+		if tree_w.len > 0 {
+			unsafe { tree_w.free() }
+		}
+	}
+
+	shortlist_cap := if n < 64 { n * 2 + 2 } else { 256 }
+	mut shortlist := []NearWindowCandidate{cap: shortlist_cap}
+	unsafe { shortlist.flags.set(.noslices) }
+	defer {
+		unsafe { shortlist.free() }
+	}
+
+	// Zero-sort O(S) streaming merge of sorted slot.start_sec and (slot.end_sec - duration_sec).
+	mut idx_a := 0
+	for idx_a < n && forecast.slots[idx_a].start_sec < job.earliest_start_sec {
+		idx_a++
+	}
+	mut idx_b := 0
+	for idx_b < n {
+		if forecast.slots[idx_b].end_sec > job.earliest_start_sec
+			&& u64(forecast.slots[idx_b].end_sec) - u64(job.earliest_start_sec) >= u64(job.duration_sec) {
+			break
+		}
+		idx_b++
+	}
+	mut emitted_earliest := false
+	mut emitted_latest := false
+	mut has_prev := false
+	mut prev_cand := i64(0)
 
 	mut has_feasible := false
 	mut earliest_start := i64(0)
-	mut earliest_eval := WindowEval{}
-	mut best_start := i64(0)
-	mut best_eval := WindowEval{}
-	for i := 0; i < candidates.len; i++ {
-		cand := candidates[i]
-		if i > 0 && cand == candidates[i - 1] {
+	mut earliest_first := 0
+	mut best_ub := math.inf(1)
+	mut hint_first := 0
+	mut hint_end := 0
+	mut direct_best_start := i64(0)
+	mut direct_best_eval := WindowEval{}
+	mut has_direct_best := false
+
+	for {
+		mut has_a := false
+		mut val_a := i64(0)
+		if !emitted_earliest {
+			has_a = true
+			val_a = job.earliest_start_sec
+		} else if idx_a < n && forecast.slots[idx_a].start_sec <= latest_start {
+			has_a = true
+			val_a = forecast.slots[idx_a].start_sec
+		}
+
+		mut has_b := false
+		mut b_from_slot := false
+		mut val_b := i64(0)
+		if idx_b < n {
+			eb := i64(u64(forecast.slots[idx_b].end_sec) - u64(job.duration_sec))
+			if eb <= latest_start {
+				has_b = true
+				b_from_slot = true
+				val_b = eb
+			} else if !emitted_latest {
+				has_b = true
+				val_b = latest_start
+			}
+		} else if !emitted_latest {
+			has_b = true
+			val_b = latest_start
+		}
+
+		if !has_a && !has_b {
+			break
+		}
+		mut cand := i64(0)
+		if has_a && (!has_b || val_a <= val_b) {
+			cand = val_a
+			if !emitted_earliest {
+				emitted_earliest = true
+			} else {
+				idx_a++
+			}
+		} else {
+			cand = val_b
+			if b_from_slot {
+				idx_b++
+			} else {
+				emitted_latest = true
+			}
+		}
+
+		if has_prev && cand == prev_cand {
 			continue
 		}
-		ev := evaluate_window(p, job, forecast, cand)!
-		if !ev.feasible {
+		has_prev = true
+		prev_cand = cand
+
+		end_sec := i64(u64(cand) + u64(job.duration_sec))
+		if hint_first < n && forecast.slots[hint_first].end_sec <= cand {
+			hint_first++
+			if hint_first < n && forecast.slots[hint_first].end_sec <= cand {
+				hint_first = upper_bound_slot_end_gt(forecast.slots, hint_first, cand)
+			}
+		}
+		first := hint_first
+		if first >= n || forecast.slots[first].start_sec > cand {
 			continue
 		}
+		if hint_end < first {
+			hint_end = first
+		}
+		if hint_end < n && forecast.slots[hint_end].end_sec < end_sec {
+			hint_end++
+			if hint_end < n && forecast.slots[hint_end].end_sec < end_sec {
+				hint_end = lower_bound_slot_end_ge(forecast.slots, hint_end, end_sec)
+			}
+		}
+		end_idx := hint_end
+		limit := if end_idx < n { end_idx } else { n - 1 }
+		g := if first + 1 < n { meta[first + 1].next_gap } else { n }
+		m := meta[first].next_miss
+		c := meta[first].next_low
+		// Exact observable precedence: gap before missing_price before low_capacity.
+		if m <= limit && m < g && m <= c {
+			return errors.new_literal(err_invalid_forecast, .invalid_input, 'forecast slot missing price_per_kwh for positive energy_cost_weight')
+		}
+		if g <= limit || c <= limit || end_idx >= n {
+			continue
+		}
+		last := end_idx
 		if !has_feasible {
 			has_feasible = true
 			earliest_start = cand
-			earliest_eval = ev
-			best_start = cand
-			best_eval = ev
-		} else if ev.total_cost < best_eval.total_cost {
-			best_start = cand
-			best_eval = ev
+			earliest_first = first
+		}
+		if !use_fast_integral || last <= first + 1 {
+			ev := evaluate_window_from(p, job, forecast, cand, first)!
+			if !has_direct_best || ev.total_cost < direct_best_eval.total_cost {
+				has_direct_best = true
+				direct_best_start = cand
+				direct_best_eval = ev
+			}
+			if ev.total_cost < best_ub {
+				best_ub = ev.total_cost
+			}
+			continue
+		}
+
+		dt_first := u64(forecast.slots[first].end_sec) - u64(cand)
+		dt_last := u64(end_sec) - u64(forecast.slots[last].start_sec)
+		sf := forecast.slots[first]
+		sl := forecast.slots[last]
+		ef := job.energy_kwh * (f64(dt_first) / inv_dur)
+		wf := p.cost.carbon_weight * (ef * effective_intensity(sf, p.cost.uncertainty_policy)) +
+			p.cost.energy_cost_weight * (if sf.has_price { ef * sf.price_per_kwh } else { 0.0 })
+		el := job.energy_kwh * (f64(dt_last) / inv_dur)
+		wl := p.cost.carbon_weight * (el * effective_intensity(sl, p.cost.uncertainty_policy)) +
+			p.cost.energy_cost_weight * (if sl.has_price { el * sl.price_per_kwh } else { 0.0 })
+
+		p_hi := meta[last].pref_w
+		p_lo := meta[first + 1].pref_w
+		mut interior := p_hi - p_lo
+		mut err_bound := 0.0
+		if p_hi <= 64.0 * interior + 1e-18 {
+			err_bound = f64(last + 4) * 1e-15 * (p_hi + wf + wl)
+		} else {
+			// Cancellation guard: query subtraction-free segment tree built lazily once.
+			if tree_w.len == 0 {
+				tree_w = build_window_seg_tree(p, job, forecast.slots)
+			}
+			interior = query_window_seg_tree(tree_w, n, first + 1, last)
+			err_bound = f64((last - first) + 64) * 1e-15 * (interior + wf + wl)
+		}
+		defer_hours := f64(u64(cand) - u64(job.earliest_start_sec)) / 3600.0
+		defer_cost := p.cost.deferral_penalty_per_hour * defer_hours
+		est_cost := wf + interior + wl + defer_cost
+		// Conservative relative bound + absolute subnormal underflow margin.
+		total_err := err_bound + 1e-13 * (est_cost + defer_cost) + f64(last - first + 4) * 1e-305
+		if !math.is_finite(est_cost) || est_cost > 1e305 {
+			_ = evaluate_window_from(p, job, forecast, cand, first)!
+		}
+		lb := est_cost - total_err
+		ub := est_cost + total_err
+		if lb <= best_ub {
+			if shortlist.len > 0 && p.cost.deferral_penalty_per_hour == 0.0 {
+				prev_sl := shortlist[shortlist.len - 1]
+				if prev_sl.last - prev_sl.first == last - first && prev_sl.dt_first == dt_first
+					&& prev_sl.dt_last == dt_last && meta[prev_sl.first].uniform_end >= last {
+					if ub < best_ub {
+						best_ub = ub
+					}
+					continue
+				}
+			}
+			if ub < best_ub {
+				best_ub = ub
+			}
+			if shortlist.len == shortlist.cap {
+				mut w := 0
+				for k := 0; k < shortlist.len; k++ {
+					if shortlist[k].cost_lb <= best_ub {
+						shortlist[w] = shortlist[k]
+						w++
+					}
+				}
+				shortlist.trim(w)
+			}
+			shortlist << NearWindowCandidate{
+				cand:     cand
+				first:    first
+				last:     last
+				dt_first: dt_first
+				dt_last:  dt_last
+				cost_lb:  lb
+			}
 		}
 	}
 	if !has_feasible {
 		return errors.new_literal(err_infeasible, .conflict, 'no feasible execution window found')
 	}
 
-	ref_start := if base_eval.feasible { job.earliest_start_sec } else { earliest_start }
-	ref_eval := if base_eval.feasible { base_eval } else { earliest_eval }
+	mut best_start := direct_best_start
+	mut best_eval := direct_best_eval
+	mut best_set := has_direct_best
+	for sc in shortlist {
+		if sc.cost_lb > best_ub {
+			continue
+		}
+		ev := evaluate_window_from(p, job, forecast, sc.cand, sc.first)!
+		if !best_set || ev.total_cost < best_eval.total_cost
+			|| (ev.total_cost == best_eval.total_cost && sc.cand < best_start) {
+			best_set = true
+			best_start = sc.cand
+			best_eval = ev
+			if ev.total_cost < best_ub {
+				best_ub = ev.total_cost
+			}
+		}
+	}
+
+	mut ref_start := job.earliest_start_sec
+	mut ref_eval := base_eval
+	if !base_eval.feasible {
+		ref_start = earliest_start
+		if earliest_start == best_start {
+			ref_eval = best_eval
+		} else {
+			ref_eval = evaluate_window_from(p, job, forecast, earliest_start, earliest_first)!
+		}
+	}
 
 	if base_eval.feasible && best_start != job.earliest_start_sec
 		&& p.policy.min_savings_ratio > 0.0 && base_eval.total_cost > 0.0 {

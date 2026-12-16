@@ -136,7 +136,7 @@ power caps, carbon-aware scheduling, and grid dispatch (verified leak-free with
 | [Budget](docs/modules/budget.md) | `import energy.budget` | Cooperative microjoule estimates, `settle()` measurements, and overshoot ledgers |
 | [Carbon](docs/modules/carbon.md) | `import energy.carbon` | Freshness-checked grid `Intensity` and GSF `SciReport` accounting |
 | [Power](docs/modules/power.md) | `import energy.power` | `.read_only` vs capability-gated `.authorized_write` power/DVFS caps with rollback |
-| [Schedule](docs/modules/schedule.md) | `import energy.schedule` | Carbon-aware workload scheduling with forecast fallbacks |
+| [Schedule](docs/modules/schedule.md) | `import energy.schedule` | Carbon-aware window scheduling (cumulative integrals + binary search) and LP / bipartite min-cost flow batch allocation |
 | [Grid](docs/modules/grid.md) | `import energy.grid` | Multi-interval LP dispatch simulation (`plan_dispatch` → `authorize_dispatch` → `run_dispatch`) |
 | [Embedded Power](docs/modules/embedded_power.md) | `import energy.embedded_power` | Board-gated sleep/wake transitions and battery/SoC profiles |
 
@@ -156,7 +156,7 @@ power caps, carbon-aware scheduling, and grid dispatch (verified leak-free with
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (8 contracts / 103
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (8 contracts / 110
 cases).
 
 ```sh
