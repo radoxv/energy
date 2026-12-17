@@ -2,8 +2,7 @@
 
 All notable changes to `radoxv/energy` are documented in this file.
 
-## [Unreleased]
-
+## 0.3.1
 - Hardened numeric scale invariance, provenance fail-closed guards, and primal
   feasibility/conservation checks across all 8 modules (`energy`, `budget`,
   `carbon`, `power`, `embedded_power`, `trials`, `grid`, `schedule`):
