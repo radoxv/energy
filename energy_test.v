@@ -701,3 +701,143 @@ fn test_measure_scope_antichain_cycle_and_meters_export() ! {
 	}
 	assert got_energy && got_power
 }
+
+fn test_measure_delta_extreme_scale_uncertainty_and_sample_quality_guard() ! {
+	d := new_domain(30, .package, 0, false)!
+	mut doms := []Domain{cap: 1}
+	unsafe { doms.flags.set(.noslices) }
+	defer {
+		unsafe { doms.free() }
+	}
+	doms << d
+	mut scope := new_measure_scope(doms)!
+	defer {
+		scope.destroy()
+	}
+
+	// Large energy (1e200 J): direct squaring overflows to +Inf, breaking sum_non_overlapping.
+	r0 := Reading{
+		meter_id:        301
+		baseline_gen:    1
+		domain:          d
+		energy:          new_energy_joules(0.0)!
+		mono_ns:         1_000_000_000
+		clock_domain_id: 1
+		quality:         .direct_calibrated
+		uncertainty_rel: 0.01
+	}
+	r_hi := Reading{
+		meter_id:        301
+		baseline_gen:    1
+		domain:          d
+		energy:          new_energy_joules(1e200)!
+		mono_ns:         2_000_000_000
+		clock_domain_id: 1
+		quality:         .direct_calibrated
+		uncertainty_rel: 0.01
+	}
+	zero_p := new_power_watts(0.0)!
+	smp_hi := measure_delta(r0, r_hi, zero_p, 0.0, .net_subtract_idle_strict)!
+	assert math.is_finite(smp_hi.uncertainty_rel)
+	assert math.abs(smp_hi.uncertainty_rel - 0.01) < 1e-12
+	mut hi_arr := []EnergySample{cap: 1}
+	unsafe { hi_arr.flags.set(.noslices) }
+	defer {
+		unsafe { hi_arr.free() }
+	}
+	hi_arr << smp_hi
+	tot_hi := scope.sum_non_overlapping(hi_arr)!
+	assert math.abs(tot_hi.uncertainty_rel - 0.01) < 1e-12
+
+	// Tiny energy (1e-200 J): direct squaring underflows to 0.0, fabricating zero uncertainty.
+	r_lo := Reading{
+		meter_id:        301
+		baseline_gen:    1
+		domain:          d
+		energy:          new_energy_joules(1e-200)!
+		mono_ns:         2_000_000_000
+		clock_domain_id: 1
+		quality:         .direct_calibrated
+		uncertainty_rel: 0.01
+	}
+	smp_lo := measure_delta(r0, r_lo, zero_p, 0.0, .net_subtract_idle_strict)!
+	assert math.abs(smp_lo.uncertainty_rel - 0.01) < 1e-12
+
+	// Both terms non-zero near f64 max: gross=1.7e308, idle=1e308, cal_u=1, idle_u=1 -> 2.8175832747594316.
+	r_max := Reading{
+		meter_id:        301
+		baseline_gen:    1
+		domain:          d
+		energy:          new_energy_joules(1.7e308)!
+		mono_ns:         2_000_000_000
+		clock_domain_id: 1
+		quality:         .direct_calibrated
+		uncertainty_rel: 1.0
+	}
+	smp_max := measure_delta(r0, r_max, new_power_watts(1e308)!, 1.0, .net_subtract_idle_strict)!
+	expected_max_u := math.hypot(1.7 / 0.7, 1.0 / 0.7)
+	assert math.is_finite(smp_max.uncertainty_rel)
+	assert math.abs(smp_max.uncertainty_rel - expected_max_u) < 1e-12
+
+	// Subnormal energy (5e-324 J) with cal_u=0.5: must preserve exact 0.5 (not underflow to 0.0).
+	r_sub := Reading{
+		meter_id:        301
+		baseline_gen:    1
+		domain:          d
+		energy:          new_energy_joules(5e-324)!
+		mono_ns:         2_000_000_000
+		clock_domain_id: 1
+		quality:         .direct_calibrated
+		uncertainty_rel: 0.5
+	}
+	smp_sub := measure_delta(r0, r_sub, zero_p, 0.0, .net_subtract_idle_strict)!
+	assert math.abs(smp_sub.uncertainty_rel - 0.5) < 1e-12
+
+	// Subnormal clamped to net == 0 with non-zero uncertainty factor: must report NaN (not 0.0).
+	smp_sub_zero := measure_delta(r0, r_sub, new_power_watts(5e-324)!, 0.0, .net_subtract_idle_clamped)!
+	assert smp_sub_zero.net_energy.joules() == 0.0
+	assert math.is_nan(smp_sub_zero.uncertainty_rel)
+
+	// EnergySample.average_power / gross_average_power must reject .unavailable and .unset quality.
+	s_unavail := EnergySample{
+		domain:          d
+		gross_energy:    new_energy_joules(0.0)!
+		net_energy:      new_energy_joules(0.0)!
+		idle_energy:     new_energy_joules(0.0)!
+		start_mono_ns:   1_000_000_000
+		end_mono_ns:     2_000_000_000
+		duration_ns:     1_000_000_000
+		clock_domain_id: 1
+		idle_policy:     .gross_no_idle_subtraction
+		quality:         .unavailable
+		uncertainty_rel: 0.0
+	}
+	if _ := s_unavail.average_power() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_unavailable
+		errors.destroy_error(err)
+	}
+	if _ := s_unavail.gross_average_power() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_unavailable
+		errors.destroy_error(err)
+	}
+	s_unset := EnergySample{
+		...s_unavail
+		quality: .unset
+	}
+	if _ := s_unset.average_power() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+	if _ := s_unset.gross_average_power() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+}

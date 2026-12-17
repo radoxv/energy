@@ -36,8 +36,21 @@ linear or convex piecewise-linear tariffs.
   dispatchable power capacity. Under `.primal_and_dual`, a single-pass
   `O(V + E)` BFS reduced-cost dual potential certificate verifies global
   optimality across every strictly positive (`> 0.0`) residual arc before
-  returning `BatchSchedule`, and conservation is checked with Neumaier
-  compensated summation directly over the emitted public allocations.
+  returning `BatchSchedule`, and per-job conservation is checked with Neumaier
+  compensated summation directly over the emitted public allocations against
+  `min(conservation_tol_kwh, 1e-9 * job.energy_kwh)` with exact IEEE-754 floored
+  sub-interval/tranche capacities (`cap_kwh <= (cap_kw * dt_sec) / 3600 < nextafter(cap_kwh, +Inf)`
+  via exact 128-bit integer comparison across all finite `f64` and `u64` durations),
+  159-bit compensated cumulative sink usage,
+  and exact binary64 pre-solve aggregate capacity checks (for exact dyadic
+  products such as 1800s/3600s/5400s/7200s, binary64 demand sums are compared
+  strictly against slot capacity without implicit decimal slack—for example,
+  `f64(0.1) + f64(0.2) > f64(0.3)` or `0.1 * 3.0` kWh into three exact `0.1` kW
+  x 1h slots fails closed with `err_infeasible` in both `plan_batch_lp` and
+  `plan_batch_flow`). On saturated zero-cost slots at 100 MW+ scale,
+  `plan_batch_lp` may fail closed with `err_solver_failed` when simplex ULP
+  overshoot triggers the cost-sensitivity guard; `plan_batch_flow` is the exact
+  high-scale planner.
 - **Boundary:** `Planner` computes schedules only; it never spawns OS processes
   or mutates external job queues.
 

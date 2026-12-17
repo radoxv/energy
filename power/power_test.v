@@ -3,28 +3,31 @@ module power
 import base.clock
 import base.errors
 import energy
+import math
 import observe
 import security.capabilities
 import time
 
 struct StubPowerHw {
 mut:
-	state          DevicePowerState = .active
-	cap            PowerCap
-	has_cap        bool = true
-	freq           FrequencyPolicy
-	has_freq       bool = true
-	thermal        ThermalSensor
-	has_thermal    bool
-	cap_calls      int
-	freq_calls     int
-	status_fail    bool
-	cap_fail       bool
-	freq_fail      bool
-	bad_status     bool
-	bad_cap_ret    bool
-	override_cap   bool
-	override_watts f64
+	state                 DevicePowerState = .active
+	cap                   PowerCap
+	has_cap               bool = true
+	freq                  FrequencyPolicy
+	has_freq              bool = true
+	thermal               ThermalSensor
+	has_thermal           bool
+	cap_calls             int
+	freq_calls            int
+	status_fail           bool
+	cap_fail              bool
+	freq_fail             bool
+	bad_status            bool
+	bad_cap_ret           bool
+	override_cap          bool
+	override_watts        f64
+	override_enforced     bool
+	override_enforced_val bool
 }
 
 fn stub_status_read(user_data voidptr) !DeviceStatus {
@@ -59,10 +62,11 @@ fn stub_apply_cap(cap PowerCap, user_data voidptr) !PowerCap {
 	if hw.bad_cap_ret {
 		return PowerCap{}
 	}
-	if hw.override_cap {
+	if hw.override_cap || hw.override_enforced {
 		ret := PowerCap{
 			...cap
-			limit_watts: hw.override_watts
+			limit_watts: if hw.override_cap { hw.override_watts } else { cap.limit_watts }
+			enforced:    if hw.override_enforced { hw.override_enforced_val } else { cap.enforced }
 		}
 		hw.cap = ret
 		return ret
@@ -657,4 +661,215 @@ fn test_restore_snapshot_arming_consecutive_apply_and_bounds_precheck() ! {
 		errors.destroy_error(err)
 	}
 	assert hw.cap_calls == calls_before
+}
+
+fn test_status_rejects_invalid_available_thermal_and_restore_checks_controller_bounds() ! {
+	dom := energy.new_domain(1, .package, 0, false)!
+	mut hw := make_test_hw(dom)
+	defer {
+		unsafe { free(hw) }
+	}
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000000), .manual)!, 0)!
+	defer {
+		mc.destroy()
+	}
+	clk := observe.manual_clock_ref(mc)!
+	mut reg := capabilities.new_registry(capabilities.RegistryConfig{
+		max_capabilities:     16
+		max_delegation_depth: 3
+		clock:                clk
+	})!
+	defer {
+		reg.destroy()
+	}
+	tok := reg.issue_root(capabilities.CapabilitySpec{
+		scope:           '/sys/power'
+		tenant_id:       'test-tenant'
+		rights:          capabilities.right_read | capabilities.right_write
+		expires_at_unix: 1700001000
+	})!
+
+	// Set initial cap right at controller min_cap_watts boundary (20.0 W).
+	hw.cap = PowerCap{
+		domain:      dom
+		limit_watts: 20.0
+		window_us:   1_000_000
+		min_watts:   15.0
+		max_watts:   150.0
+		enforced:    true
+	}
+	mut pc := new_controller(ControllerConfig{
+		domain:                  dom
+		access_mode:             .authorized_write
+		required_scope:          '/sys/power/pkg0'
+		authority:               &reg
+		min_cap_watts:           20.0
+		max_cap_watts:           100.0
+		supported_governor_mask: governor_bit(.balanced)
+		status_fn:               stub_status_read
+		apply_cap_fn:            stub_apply_cap
+		user_data:               voidptr(hw)
+		is_simulated_provider:   true
+	})!
+	defer {
+		pc.destroy()
+	}
+
+	// Available thermal sensor with NaN temperature or sensor_id == 0 must be rejected by status().
+	hw.thermal = ThermalSensor{
+		sensor_id:            1
+		temp_celsius:         math.nan()
+		critical_celsius:     95.0
+		calibration_offset_c: 0.0
+		observed_mono_ns:     1_000_000_000
+		clock_domain_id:      1
+		quality:              .direct_calibrated
+	}
+	if _ := pc.status() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_provider_failed
+		errors.destroy_error(err)
+	}
+
+	hw.thermal = ThermalSensor{
+		sensor_id:            0
+		temp_celsius:         42.0
+		critical_celsius:     95.0
+		calibration_offset_c: 0.0
+		observed_mono_ns:     1_000_000_000
+		clock_domain_id:      1
+		quality:              .direct_calibrated
+	}
+	if _ := pc.status() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_provider_failed
+		errors.destroy_error(err)
+	}
+
+	// Unavailable thermal sensor is still allowed through status() without failing device status.
+	hw.thermal = ThermalSensor{
+		sensor_id:            1
+		temp_celsius:         0.0
+		critical_celsius:     95.0
+		calibration_offset_c: 0.0
+		observed_mono_ns:     1_000_000_000
+		clock_domain_id:      1
+		quality:              .unavailable
+	}
+	st_unavail := pc.status()!
+	assert st_unavail.has_thermal && st_unavail.thermal.quality == .unavailable
+
+	// Apply a 50 W cap, then simulate restore returning 19.9999995 W (< pc.min_cap_watts = 20.0 W,
+	// yet within 1e-6 of restore_cap = 20.0 W): restore_power_cap must reject out-of-controller-bounds.
+	_ = pc.apply_power_cap(mut reg, tok, PowerCap{
+		domain:      dom
+		limit_watts: 50.0
+		window_us:   1_000_000
+		min_watts:   15.0
+		max_watts:   150.0
+		enforced:    true
+	})!
+	hw.override_cap = true
+	hw.override_watts = 19.9999995
+	if _ := pc.restore_power_cap(mut reg, tok) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_provider_failed
+		errors.destroy_error(err)
+	}
+	assert pc.has_cap_restore()
+	hw.override_cap = false
+
+	// Restore returning enforced == false when prior snapshot had enforced == true must fail.
+	hw.override_enforced = true
+	hw.override_enforced_val = false
+	if _ := pc.restore_power_cap(mut reg, tok) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_provider_failed
+		errors.destroy_error(err)
+	}
+	assert pc.has_cap_restore()
+	hw.override_enforced = false
+	restored := pc.restore_power_cap(mut reg, tok)!
+	assert restored.limit_watts == 20.0
+	assert restored.enforced
+
+	// Upper controller bound: prior snapshot at max_cap_watts (100.0 W), restore returns 100.0000005 W.
+	hw.cap = PowerCap{
+		domain:      dom
+		limit_watts: 100.0
+		window_us:   1_000_000
+		min_watts:   15.0
+		max_watts:   150.0
+		enforced:    true
+	}
+	_ = pc.apply_power_cap(mut reg, tok, PowerCap{
+		domain:      dom
+		limit_watts: 50.0
+		window_us:   1_000_000
+		min_watts:   15.0
+		max_watts:   150.0
+		enforced:    true
+	})!
+	hw.override_cap = true
+	hw.override_watts = 100.0000005
+	if _ := pc.restore_power_cap(mut reg, tok) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_provider_failed
+		errors.destroy_error(err)
+	}
+	assert pc.has_cap_restore()
+	hw.override_cap = false
+	restored_hi := pc.restore_power_cap(mut reg, tok)!
+	assert restored_hi.limit_watts == 100.0
+
+	// Tiny cap scale [1e-12, 1.0]: restore returning 5e-7 W for 1e-12 W snapshot must fail.
+	hw.cap = PowerCap{
+		domain:      dom
+		limit_watts: 1e-12
+		window_us:   1_000_000
+		min_watts:   1e-12
+		max_watts:   1.0
+		enforced:    true
+	}
+	mut pc_tiny := new_controller(ControllerConfig{
+		domain:                  dom
+		access_mode:             .authorized_write
+		required_scope:          '/sys/power/pkg0'
+		authority:               &reg
+		min_cap_watts:           1e-12
+		max_cap_watts:           1.0
+		supported_governor_mask: governor_bit(.balanced)
+		status_fn:               stub_status_read
+		apply_cap_fn:            stub_apply_cap
+		user_data:               voidptr(hw)
+		is_simulated_provider:   true
+	})!
+	defer {
+		pc_tiny.destroy()
+	}
+	_ = pc_tiny.apply_power_cap(mut reg, tok, PowerCap{
+		domain:      dom
+		limit_watts: 0.5
+		window_us:   1_000_000
+		min_watts:   1e-12
+		max_watts:   1.0
+		enforced:    true
+	})!
+	hw.override_cap = true
+	hw.override_watts = 5e-7
+	if _ := pc_tiny.restore_power_cap(mut reg, tok) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_provider_failed
+		errors.destroy_error(err)
+	}
+	assert pc_tiny.has_cap_restore()
+	hw.override_cap = false
+	restored_tiny := pc_tiny.restore_power_cap(mut reg, tok)!
+	assert restored_tiny.limit_watts == 1e-12
 }

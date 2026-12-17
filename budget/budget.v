@@ -173,6 +173,10 @@ pub fn (t ThermalState) is_fresh(now_mono_ns u64, clock_domain_id u64, max_age_n
 		|| t.clock_domain_id != clock_domain_id {
 		return false
 	}
+	if t.has_temp && (!math.is_finite(t.temp_celsius) || t.temp_celsius < -273.15
+		|| t.temp_celsius > 300.0) {
+		return false
+	}
 	if now_mono_ns < t.observed_mono_ns {
 		return false
 	}

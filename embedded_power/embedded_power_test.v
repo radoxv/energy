@@ -776,4 +776,12 @@ fn test_simulated_wake_cost_and_zero_power_unavailable() ! {
 	est_zero := hw_dp.estimate_sleep_energy(.active, .deep_sleep, 0)!
 	assert est_zero.kind() == .estimated
 	assert est_zero.amount()? == 0
+
+	// Uninitialized, closed, or destroyed DevicePower must fail closed to .unavailable in wake_cost().
+	zero_dp := DevicePower{}
+	assert zero_dp.wake_cost(ev).kind() == .unavailable
+	hw_dp.close()
+	assert hw_dp.wake_cost(ev).kind() == .unavailable
+	hw_dp.destroy()
+	assert hw_dp.wake_cost(ev).kind() == .unavailable
 }

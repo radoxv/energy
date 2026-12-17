@@ -276,7 +276,9 @@ pub fn (j FlexibleJob) validate() ! {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'job energy_kwh and power_kw must be finite and > 0')
 	}
 	max_energy_kwh := j.power_kw * (f64(j.duration_sec) / 3600.0)
-	if !math.is_finite(max_energy_kwh) || j.energy_kwh > max_energy_kwh + 1e-9 {
+	tol := math.max(math.min(1e-9, max_energy_kwh * 1e-9), 8.0 * 2.220446049250313e-16 * max_energy_kwh)
+	if !math.is_finite(max_energy_kwh)
+		|| (j.energy_kwh > max_energy_kwh && (j.energy_kwh - max_energy_kwh) > tol) {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'job energy_kwh exceeds power_kw * duration')
 	}
 	if !math.is_finite(j.min_quality_score) || !math.is_finite(j.baseline_quality_score)
@@ -1345,8 +1347,7 @@ fn solve_batch_lp(ctx &bctx.Context, planner Planner, jobs []FlexibleJob, eff_de
 				continue
 			}
 			dt_sec := u64(sub_end[k]) - u64(sub_start[k])
-			dt_h := f64(dt_sec) / 3600.0
-			max_e := cap_kw * dt_h
+			max_e := sub_cap_kwh_floor(cap_kw, dt_sec)
 			eff_i := effective_intensity(slot, planner.cost.uncertainty_policy)
 			price := if slot.has_price { slot.price_per_kwh } else { 0.0 }
 			unit_cost := planner.cost.carbon_weight * eff_i +
@@ -1359,6 +1360,118 @@ fn solve_batch_lp(ctx &bctx.Context, planner Planner, jobs []FlexibleJob, eff_de
 			var_sub << k
 			var_max_e << max_e
 			var_unit_cost << unit_cost
+		}
+	}
+
+	mut job_max_caps := []NeumaierSum{len: jobs.len, init: NeumaierSum{}}
+	unsafe { job_max_caps.flags.set(.noslices) }
+	defer {
+		unsafe { job_max_caps.free() }
+	}
+	mut job_cap_err := []NeumaierSum{len: jobs.len, init: NeumaierSum{}}
+	unsafe { job_cap_err.flags.set(.noslices) }
+	defer {
+		unsafe { job_cap_err.free() }
+	}
+	mut job_cap_covered := []bool{len: jobs.len, init: false}
+	unsafe { job_cap_covered.flags.set(.noslices) }
+	defer {
+		unsafe { job_cap_covered.free() }
+	}
+	eps_f64 := 2.220446049250313e-16
+	for v := 0; v < n_vars; v++ {
+		vj := var_job[v]
+		if job_cap_covered[vj] {
+			continue
+		}
+		e_req := jobs[vj].energy_kwh
+		v_cap := var_max_e[v]
+		vk := var_sub[v]
+		dt_sec := u64(sub_end[vk]) - u64(sub_start[vk])
+		slot_v := forecast.slots[var_slot[v]]
+		cap_kw_v := if jobs[vj].power_kw < slot_v.available_capacity_kw {
+			jobs[vj].power_kw
+		} else {
+			slot_v.available_capacity_kw
+		}
+		if v_cap >= e_req {
+			job_cap_covered[vj] = true
+			continue
+		}
+		job_max_caps[vj].add(v_cap)
+		job_cap_err[vj].add(sub_cap_error_bound(cap_kw_v, dt_sec, v_cap))
+		cur_val := job_max_caps[vj].value()
+		if !math.is_finite(cur_val) || job_max_caps[vj].diff_from(e_req) >= 0.0 {
+			job_cap_covered[vj] = true
+		}
+	}
+	for j := 0; j < jobs.len; j++ {
+		if job_cap_covered[j] {
+			continue
+		}
+		e_req := jobs[j].energy_kwh
+		// Align per-job pre-check rounding allowance with FlexibleJob.validate() (8 * eps * e_req)
+		// so rated-power multi-slot jobs like energy_kwh = 0.1 * 3.0 across 3 x 1h slots are never
+		// falsely rejected as infeasible while slot capacity remains verified strictly below.
+		job_round_tol := 8.0 * eps_f64 * e_req
+		job_err_ub := job_cap_err[j].value() + job_cap_err[j].max_abs_error()
+		shortfall := -job_max_caps[j].diff_from(e_req) - job_max_caps[j].max_abs_error() - job_err_ub - job_round_tol
+		if !math.is_finite(shortfall) {
+			return errors.new_literal(err_solver_failed, .internal, 'non-finite batch LP job capacity check')
+		}
+		if shortfall > 0.0 {
+			return errors.new_literal(err_infeasible, .conflict, 'batch LP job demand exceeds eligible slot capacity')
+		}
+	}
+
+	mut sub_caps := []f64{len: n_subs, init: 0.0}
+	unsafe { sub_caps.flags.set(.noslices) }
+	defer {
+		unsafe { sub_caps.free() }
+	}
+	mut total_job_demand := NeumaierSum{}
+	for j := 0; j < jobs.len; j++ {
+		total_job_demand.add(jobs[j].energy_kwh)
+	}
+	tot_dem_val := total_job_demand.value()
+	mut total_sub_cap := NeumaierSum{}
+	mut tot_cap_err := NeumaierSum{}
+	mut tot_covered := !math.is_finite(tot_dem_val)
+	for k := 0; k < n_subs; k++ {
+		if !sub_active[k] {
+			continue
+		}
+		slot := forecast.slots[sub_slot[k]]
+		dt_sec := u64(sub_end[k]) - u64(sub_start[k])
+		max_sub_e := sub_cap_kwh_floor(slot.available_capacity_kw, dt_sec)
+		if !math.is_finite(max_sub_e) {
+			return errors.new_literal(err_solver_failed, .internal, 'non-finite sub-interval capacity bound')
+		}
+		sub_caps[k] = max_sub_e
+		if tot_covered {
+			continue
+		}
+		if max_sub_e > tot_dem_val && total_job_demand.diff_from(max_sub_e) <= 0.0 {
+			tot_covered = true
+			continue
+		}
+		total_sub_cap.add(max_sub_e)
+		if dt_sec % u64(225) != 0 {
+			tot_cap_err.add(sub_cap_error_bound(slot.available_capacity_kw, dt_sec, max_sub_e))
+		}
+		if !math.is_finite(total_sub_cap.value())
+			|| total_job_demand.diff_from_sum(total_sub_cap) <= 0.0 {
+			tot_covered = true
+		}
+	}
+	if !tot_covered {
+		tot_err_ub := tot_cap_err.value() + tot_cap_err.max_abs_error()
+		tot_shortfall := total_job_demand.diff_from_sum(total_sub_cap) - total_job_demand.max_abs_error() - total_sub_cap.max_abs_error() - tot_err_ub
+		if !math.is_finite(tot_shortfall) {
+			return errors.new_literal(err_solver_failed, .internal, 'non-finite batch LP aggregate capacity check')
+		}
+		if tot_shortfall > 0.0 {
+			return errors.new_literal(err_infeasible, .conflict, 'batch LP total demand exceeds available slot capacity')
 		}
 	}
 
@@ -1399,12 +1512,7 @@ fn solve_batch_lp(ctx &bctx.Context, planner Planner, jobs []FlexibleJob, eff_de
 		if !sub_active[k] {
 			continue
 		}
-		slot := forecast.slots[sub_slot[k]]
-		sub_dt_h := f64(u64(sub_end[k]) - u64(sub_start[k])) / 3600.0
-		max_sub_e := slot.available_capacity_kw * sub_dt_h
-		if !math.is_finite(max_sub_e) {
-			return errors.new_literal(err_solver_failed, .internal, 'non-finite sub-interval capacity bound')
-		}
+		max_sub_e := sub_caps[k]
 		for v := 0; v < n_vars; v++ {
 			coeffs[v] = if var_sub[v] == k { 1.0 } else { 0.0 }
 		}
@@ -1446,10 +1554,15 @@ fn solve_batch_lp(ctx &bctx.Context, planner Planner, jobs []FlexibleJob, eff_de
 		}
 	}
 
-	mut job_sums := []f64{len: jobs.len, init: 0.0}
+	mut job_sums := []NeumaierSum{len: jobs.len, init: NeumaierSum{}}
 	unsafe { job_sums.flags.set(.noslices) }
 	defer {
 		unsafe { job_sums.free() }
+	}
+	mut sub_sums := []NeumaierSum{len: n_subs, init: NeumaierSum{}}
+	unsafe { sub_sums.flags.set(.noslices) }
+	defer {
+		unsafe { sub_sums.free() }
 	}
 
 	mut allocs := []SlotAllocation{cap: n_vars}
@@ -1461,92 +1574,113 @@ fn solve_batch_lp(ctx &bctx.Context, planner Planner, jobs []FlexibleJob, eff_de
 		}
 	}
 
-	mut total_carbon := 0.0
-	mut total_cost := 0.0
+	mut total_carbon := NeumaierSum{}
+	mut total_cost := NeumaierSum{}
 	mut cur_job := -1
 	mut cur_slot := -1
-	mut cur_energy := 0.0
+	mut cur_energy := NeumaierSum{}
 	for v := 0; v < n_vars; v++ {
-		x_val := sol.value_at(v) or {
+		raw_x := sol.value_at(v) or {
 			return errors.new_literal(err_solver_failed, .internal, 'missing lp primal value')
 		}
+		if !math.is_finite(raw_x) {
+			return errors.new_literal(err_solver_failed, .internal, 'non-finite lp primal value')
+		}
+		v_cap := var_max_e[v]
+		v_bound_tol := math.max(math.min(1e-9, v_cap * 1e-9), 8.0 * eps_f64 * v_cap)
+		if raw_x < -v_bound_tol {
+			return errors.new_literal(err_solver_failed, .internal, 'batch LP primal lower bound violated')
+		}
+		if raw_x > v_cap + v_bound_tol {
+			return errors.new_literal(err_solver_failed, .internal, 'batch LP primal upper bound violated')
+		}
+		x_val := if raw_x > 0.0 { raw_x } else { 0.0 }
 		vj := var_job[v]
 		vs := var_slot[v]
-		job_sums[vj] += x_val
 		if vj != cur_job || vs != cur_slot {
-			if cur_job >= 0 && cur_energy > 1e-12 {
-				job := jobs[cur_job]
-				slot := forecast.slots[cur_slot]
-				ov_start := if slot.start_sec > job.earliest_start_sec {
-					slot.start_sec
-				} else {
-					job.earliest_start_sec
-				}
-				ov_end := if slot.end_sec < eff_deadlines[cur_job] {
-					slot.end_sec
-				} else {
-					eff_deadlines[cur_job]
-				}
-				ov_h := f64(u64(ov_end) - u64(ov_start)) / 3600.0
-				allocs << SlotAllocation{
-					job_id:     job.job_id
-					slot_index: cur_slot
-					energy_kwh: cur_energy
-					power_kw:   cur_energy / ov_h
-				}
+			cur_e := cur_energy.value()
+			if cur_job >= 0 && cur_e > 0.0 {
+				al := make_slot_allocation(jobs[cur_job], forecast.slots[cur_slot], cur_slot,
+					eff_deadlines[cur_job], cur_e)!
+				allocs << al
+				job_sums[cur_job].add(al.energy_kwh)
 			}
 			cur_job = vj
 			cur_slot = vs
-			cur_energy = 0.0
+			cur_energy = NeumaierSum{}
 		}
-		if x_val > 1e-12 {
+		if x_val > 0.0 {
 			slot := forecast.slots[vs]
-			cur_energy += x_val
-			total_carbon += x_val * slot.gco2e_per_kwh
-			total_cost += x_val * var_unit_cost[v]
+			cur_energy.add(x_val)
+			sub_sums[var_sub[v]].add(x_val)
+			total_carbon.add(x_val * slot.gco2e_per_kwh)
+			total_cost.add(x_val * var_unit_cost[v])
 		}
 	}
-	if cur_job >= 0 && cur_energy > 1e-12 {
-		job := jobs[cur_job]
-		slot := forecast.slots[cur_slot]
-		ov_start := if slot.start_sec > job.earliest_start_sec {
-			slot.start_sec
-		} else {
-			job.earliest_start_sec
+	cur_e_last := cur_energy.value()
+	if cur_job >= 0 && cur_e_last > 0.0 {
+		al := make_slot_allocation(jobs[cur_job], forecast.slots[cur_slot], cur_slot,
+			eff_deadlines[cur_job], cur_e_last)!
+		allocs << al
+		job_sums[cur_job].add(al.energy_kwh)
+	}
+
+	final_carbon := total_carbon.value()
+	final_cost := total_cost.value()
+	if !math.is_finite(final_carbon) || !math.is_finite(final_cost) {
+		return errors.new_literal(err_solver_failed, .internal, 'non-finite batch LP carbon or cost total')
+	}
+
+	mut max_unit_cost := 0.0
+	for v := 0; v < n_vars; v++ {
+		if var_unit_cost[v] > max_unit_cost {
+			max_unit_cost = var_unit_cost[v]
 		}
-		ov_end := if slot.end_sec < eff_deadlines[cur_job] {
-			slot.end_sec
-		} else {
-			eff_deadlines[cur_job]
+	}
+	cost_tol := math.max(1e-9, math.abs(final_cost) * 1e-9)
+	for k := 0; k < n_subs; k++ {
+		if !sub_active[k] {
+			continue
 		}
-		ov_h := f64(u64(ov_end) - u64(ov_start)) / 3600.0
-		allocs << SlotAllocation{
-			job_id:     job.job_id
-			slot_index: cur_slot
-			energy_kwh: cur_energy
-			power_kw:   cur_energy / ov_h
+		cap := sub_caps[k]
+		// sub_caps[k] is already conservatively floored <= C_exact by construction,
+		// so excess measures only simplex primal overshoot above the true physical bound.
+		sub_tol := f64(jobs.len + 2) * 4.0 * eps_f64 * cap
+		excess := sub_sums[k].diff_from(cap) + sub_sums[k].max_abs_error()
+		slot_k := forecast.slots[sub_slot[k]]
+		eff_i_k := effective_intensity(slot_k, planner.cost.uncertainty_policy)
+		price_k := if slot_k.has_price { slot_k.price_per_kwh } else { 0.0 }
+		sub_ucost := planner.cost.carbon_weight * eff_i_k +
+			planner.cost.energy_cost_weight * price_k
+		cost_gap := if max_unit_cost > sub_ucost { max_unit_cost - sub_ucost } else { 0.0 }
+		cost_impact := if excess > 0.0 { excess * cost_gap } else { 0.0 }
+		if !math.is_finite(excess) || !math.is_finite(cost_impact) || excess > sub_tol
+			|| cost_impact > cost_tol {
+			return errors.new_literal(err_solver_failed, .internal, 'batch LP sub-interval capacity exceeded')
 		}
 	}
 
 	mut max_res := 0.0
 	for j := 0; j < jobs.len; j++ {
-		res := math.abs(job_sums[j] - jobs[j].energy_kwh)
+		res := math.abs(job_sums[j].diff_from(jobs[j].energy_kwh)) + job_sums[j].max_abs_error()
+		if !math.is_finite(res) {
+			return errors.new_literal(err_solver_failed, .internal, 'non-finite batch LP conservation residual')
+		}
 		if res > max_res {
 			max_res = res
 		}
-	}
-	if max_res > 1e-5 {
-		return errors.new_literal(err_solver_failed, .internal, 'batch LP energy conservation residual exceeded tolerance')
-	}
-	if !math.is_finite(total_carbon) || !math.is_finite(total_cost) {
-		return errors.new_literal(err_solver_failed, .internal, 'non-finite batch LP carbon or cost total')
+		job_err_ub := job_cap_err[j].value() + job_cap_err[j].max_abs_error()
+		job_tol := math.max(job_err_ub, math.min(1e-5, jobs[j].energy_kwh * 1e-6))
+		if res > job_tol {
+			return errors.new_literal(err_solver_failed, .internal, 'batch LP energy conservation residual exceeded tolerance')
+		}
 	}
 
 	ok = true
 	return BatchSchedule{
 		accounting_method:             forecast.accounting_method
-		total_carbon_gco2e:            total_carbon
-		total_cost:                    total_cost
+		total_carbon_gco2e:            final_carbon
+		total_cost:                    final_cost
 		max_conservation_residual_kwh: max_res
 		allocations:                   allocs
 		valid:                         true

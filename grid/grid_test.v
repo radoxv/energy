@@ -1112,3 +1112,164 @@ fn test_plan_dispatch_rejects_simultaneous_charge_discharge_and_non_finite_carbo
 		errors.destroy_error(err)
 	}
 }
+
+fn test_load_config_scale_invariant_required_kwh_bounds() ! {
+	// Tiny inflexible_base load: required_kwh = 5e-7 is 5000x larger than 1e-10 and must be rejected.
+	min_tiny := [1e-10]
+	max_tiny := [1e-10]
+	defer {
+		unsafe {
+			min_tiny.free()
+			max_tiny.free()
+		}
+	}
+	if mut l := new_load(LoadConfig{
+		id:           1
+		kind:         .inflexible_base
+		min_kw:       min_tiny
+		max_kw:       max_tiny
+		required_kwh: 5e-7
+		interval_sec: 3600
+	}) {
+		l.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	// Zero-power inflexible_base with non-zero required_kwh must be rejected.
+	z_kw := [0.0]
+	defer {
+		unsafe { z_kw.free() }
+	}
+	if mut l := new_load(LoadConfig{
+		id:           2
+		kind:         .inflexible_base
+		min_kw:       z_kw
+		max_kw:       z_kw
+		required_kwh: 1e-7
+		interval_sec: 3600
+	}) {
+		l.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	// Tiny flexible_shiftable load: required_kwh = 5e-10 is 500x larger than max 1e-12 and must be rejected.
+	flex_lo := [0.0]
+	flex_hi := [1e-12]
+	defer {
+		unsafe {
+			flex_lo.free()
+			flex_hi.free()
+		}
+	}
+	if mut l := new_load(LoadConfig{
+		id:           3
+		kind:         .flexible_shiftable
+		min_kw:       flex_lo
+		max_kw:       flex_hi
+		required_kwh: 5e-10
+		interval_sec: 3600
+	}) {
+		l.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	// Large-scale negative checks: tightening must not loosen checks above 1 kWh.
+	kw_1e5 := [1e5]
+	kw_1e10 := [1e10]
+	kw_1e6_lo := [0.0]
+	kw_1e6_hi := [1e6]
+	kw_1e10_lo := [0.0]
+	defer {
+		unsafe {
+			kw_1e5.free()
+			kw_1e10.free()
+			kw_1e6_lo.free()
+			kw_1e6_hi.free()
+			kw_1e10_lo.free()
+		}
+	}
+	if mut l := new_load(LoadConfig{
+		id:           10
+		kind:         .inflexible_base
+		min_kw:       kw_1e5
+		max_kw:       kw_1e5
+		required_kwh: 1e5 + 0.1
+		interval_sec: 3600
+	}) {
+		l.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+	if mut l := new_load(LoadConfig{
+		id:           11
+		kind:         .inflexible_base
+		min_kw:       kw_1e10
+		max_kw:       kw_1e10
+		required_kwh: 1e10 + 5000.0
+		interval_sec: 3600
+	}) {
+		l.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+	if mut l := new_load(LoadConfig{
+		id:           12
+		kind:         .flexible_shiftable
+		min_kw:       kw_1e6_lo
+		max_kw:       kw_1e6_hi
+		required_kwh: 1e6 + 1e-3
+		interval_sec: 3600
+	}) {
+		l.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+	if mut l := new_load(LoadConfig{
+		id:           13
+		kind:         .flexible_shiftable
+		min_kw:       kw_1e10_lo
+		max_kw:       kw_1e10
+		required_kwh: 1e10 + 5.0
+		interval_sec: 3600
+	}) {
+		l.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	// Large exact inflexible_base load over 96 x 1200s intervals (sum rounding > 1e-6) must succeed.
+	mut big := []f64{len: 96, init: 1e10}
+	defer {
+		unsafe { big.free() }
+	}
+	exact_req := 96.0 * 1e10 / 3.0
+	mut l_big := new_load(LoadConfig{
+		id:           4
+		kind:         .inflexible_base
+		min_kw:       big
+		max_kw:       big
+		required_kwh: exact_req
+		interval_sec: 1200
+	})!
+	defer {
+		l_big.destroy()
+	}
+	assert l_big.is_valid()
+}

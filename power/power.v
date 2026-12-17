@@ -354,8 +354,16 @@ pub fn (pc &PowerController) status() !DeviceStatus {
 			return errors.new_literal(err_provider_failed, .unavailable, 'provider returned invalid current_freq')
 		}
 	}
-	if st.has_thermal && st.thermal.quality == .unset {
-		return errors.new_literal(err_provider_failed, .unavailable, 'provider returned unset thermal quality')
+	if st.has_thermal {
+		if st.thermal.quality == .unset {
+			return errors.new_literal(err_provider_failed, .unavailable, 'provider returned unset thermal quality')
+		}
+		if st.thermal.quality != .unavailable {
+			st.thermal.validate() or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_provider_failed, .unavailable, 'provider returned invalid thermal sensor')
+			}
+		}
 	}
 	if pc.is_simulated_provider && !st.is_simulated_provider {
 		return DeviceStatus{
@@ -456,8 +464,11 @@ pub fn (mut pc PowerController) restore_power_cap(mut reg capabilities.Capabilit
 		errors.destroy_error(err)
 		return errors.new_literal(err_provider_failed, .unavailable, 'restore_power_cap provider returned invalid cap')
 	}
+	tol := math.min(1e-6, pc.restore_cap.limit_watts * 1e-6)
 	if !restored.domain.equals(pc.restore_cap.domain)
-		|| math.abs(restored.limit_watts - pc.restore_cap.limit_watts) > 1e-6
+		|| restored.enforced != pc.restore_cap.enforced
+		|| restored.limit_watts < pc.min_cap_watts || restored.limit_watts > pc.max_cap_watts
+		|| math.abs(restored.limit_watts - pc.restore_cap.limit_watts) > tol
 		|| restored.window_us != pc.restore_cap.window_us {
 		return errors.new_literal(err_provider_failed, .unavailable, 'restore_power_cap provider returned mismatched cap')
 	}

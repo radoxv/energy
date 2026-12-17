@@ -581,3 +581,77 @@ fn test_settle_exceeding_hard_limit_sets_hard_overshoot_and_should_stop() ! {
 	assert settlement.period_hard_overshoot_joules > 0.0
 	assert math.abs(settlement.period_hard_overshoot_joules - 25.0) < 1e-9
 }
+
+fn test_thermal_is_fresh_rejects_non_finite_and_out_of_range_temperature() {
+	t_nan := ThermalState{
+		level:            .nominal
+		temp_celsius:     math.nan()
+		has_temp:         true
+		observed_mono_ns: 1_000_000_000
+		clock_domain_id:  1
+	}
+	assert !t_nan.is_fresh(1_500_000_000, 1, 1_000_000_000)
+
+	t_inf := ThermalState{
+		level:            .nominal
+		temp_celsius:     math.inf(1)
+		has_temp:         true
+		observed_mono_ns: 1_000_000_000
+		clock_domain_id:  1
+	}
+	assert !t_inf.is_fresh(1_500_000_000, 1, 1_000_000_000)
+
+	t_ninf := ThermalState{
+		level:            .nominal
+		temp_celsius:     math.inf(-1)
+		has_temp:         true
+		observed_mono_ns: 1_000_000_000
+		clock_domain_id:  1
+	}
+	assert !t_ninf.is_fresh(1_500_000_000, 1, 1_000_000_000)
+
+	t_below := ThermalState{
+		level:            .nominal
+		temp_celsius:     -273.16
+		has_temp:         true
+		observed_mono_ns: 1_000_000_000
+		clock_domain_id:  1
+	}
+	assert !t_below.is_fresh(1_500_000_000, 1, 1_000_000_000)
+
+	t_oob := ThermalState{
+		level:            .nominal
+		temp_celsius:     500.0
+		has_temp:         true
+		observed_mono_ns: 1_000_000_000
+		clock_domain_id:  1
+	}
+	assert !t_oob.is_fresh(1_500_000_000, 1, 1_000_000_000)
+
+	t_lo_ok := ThermalState{
+		level:            .nominal
+		temp_celsius:     -273.15
+		has_temp:         true
+		observed_mono_ns: 1_000_000_000
+		clock_domain_id:  1
+	}
+	assert t_lo_ok.is_fresh(1_500_000_000, 1, 1_000_000_000)
+
+	t_hi_ok := ThermalState{
+		level:            .nominal
+		temp_celsius:     300.0
+		has_temp:         true
+		observed_mono_ns: 1_000_000_000
+		clock_domain_id:  1
+	}
+	assert t_hi_ok.is_fresh(1_500_000_000, 1, 1_000_000_000)
+
+	t_ok := ThermalState{
+		level:            .nominal
+		temp_celsius:     42.0
+		has_temp:         true
+		observed_mono_ns: 1_000_000_000
+		clock_domain_id:  1
+	}
+	assert t_ok.is_fresh(1_500_000_000, 1, 1_000_000_000)
+}

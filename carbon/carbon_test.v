@@ -504,3 +504,117 @@ fn test_zero_value_operational_emissions_quantities_fail_closed() ! {
 		errors.destroy_error(err)
 	}
 }
+
+fn test_aggregate_intensities_extreme_scale_underflow_and_negative_zero_normalization() ! {
+	i0 := make_sample_intensity(0.0, 'DE', .location_based, 1700000000, 0, 300)!
+	i_huge := make_sample_intensity(1e200, 'DE', .location_based, 1700000100, 0, 300)!
+	mut extreme_hi := []Intensity{cap: 2}
+	unsafe { extreme_hi.flags.set(.noslices) }
+	defer {
+		unsafe { extreme_hi.free() }
+	}
+	extreme_hi << i0
+	extreme_hi << i_huge
+	st_hi := aggregate_intensities(extreme_hi)!
+	assert math.abs(st_hi.mean_gco2e_per_kwh - 5e199) <= 1e187
+	assert math.abs(st_hi.std_dev_gco2e_per_kwh - math.sqrt(0.5) * 1e200) <= 1e187
+
+	// Tiny intensities [0, 1e-200] must not underflow std_dev to 0.0.
+	i_tiny := make_sample_intensity(1e-200, 'DE', .location_based, 1700000100, 0, 300)!
+	mut extreme_lo := []Intensity{cap: 2}
+	unsafe { extreme_lo.flags.set(.noslices) }
+	defer {
+		unsafe { extreme_lo.free() }
+	}
+	extreme_lo << i0
+	extreme_lo << i_tiny
+	st_lo := aggregate_intensities(extreme_lo)!
+	assert math.abs(st_lo.mean_gco2e_per_kwh - 5e-201) <= 1e-213
+	assert math.abs(st_lo.std_dev_gco2e_per_kwh - math.sqrt(0.5) * 1e-200) <= 1e-213
+
+	// Extreme wide-range samples [1e-100, 1e308]: min and max must remain exact original values (not underflowed to 0.0).
+	i_wide_lo := make_sample_intensity(1e-100, 'DE', .location_based, 1700000000, 0, 300)!
+	i_wide_hi := make_sample_intensity(1e308, 'DE', .location_based, 1700000100, 0, 300)!
+	mut wide := []Intensity{cap: 2}
+	unsafe { wide.flags.set(.noslices) }
+	defer {
+		unsafe { wide.free() }
+	}
+	wide << i_wide_lo
+	wide << i_wide_hi
+	st_wide := aggregate_intensities(wide)!
+	assert st_wide.min_gco2e_per_kwh == 1e-100
+	assert st_wide.max_gco2e_per_kwh == 1e308
+
+	// Operational emissions underflow guard: 1e-320 J * 1e308 gCO2e/kWh -> ~2.7778e-19 gCO2e.
+	t0 := make_ts(1700000000, 0)!
+	t1 := make_ts(1700003600, 0)!
+	win := new_time_window(t0, t1)!
+	i_max := make_sample_intensity(1e308, 'DE', .location_based, 1700000000, 0, 300)!
+	op_sub := compute_operational(energy.new_energy_joules(1e-320)!, i_max, t0, .require_fresh)!
+	expected_sub := (1e-320 * 1e308) / energy.joules_per_kwh
+	assert math.abs(op_sub.gco2e - expected_sub) <= expected_sub * 1e-12
+
+	// Embodied allocation underflow guard: TE=1e308, Ti=1e-100, EL=1e308 -> 1e-100 gCO2e;
+	// and TE=1e-16, Ti=1e17, EL=1e308 -> 1e-307 (time_share) and 5e-308 (time_and_resource_share, RS=0.5).
+	emb_sub := compute_embodied(EmbodiedSpec{
+		total_embodied_gco2e:    1e308
+		expected_lifespan_sec:   1e308
+		active_duration_sec:     1e-100
+		reserved_resource_share: 1.0
+		method:                  .time_share
+		assumptions_tag:         'sub-ratio'
+	})!
+	assert math.abs(emb_sub.gco2e - 1e-100) <= 1e-112
+	emb_small_te := compute_embodied(EmbodiedSpec{
+		total_embodied_gco2e:    1e-16
+		expected_lifespan_sec:   1e308
+		active_duration_sec:     1e17
+		reserved_resource_share: 1.0
+		method:                  .time_share
+		assumptions_tag:         'small-te'
+	})!
+	assert math.abs(emb_small_te.gco2e - 1e-307) <= 1e-318
+	emb_small_te_rs := compute_embodied(EmbodiedSpec{
+		total_embodied_gco2e:    1e-16
+		expected_lifespan_sec:   1e308
+		active_duration_sec:     1e17
+		reserved_resource_share: 0.5
+		method:                  .time_and_resource_share
+		assumptions_tag:         'small-te-rs'
+	})!
+	assert math.abs(emb_small_te_rs.gco2e - 5e-308) <= 1e-318
+
+	// Negative zero intensity / embodied values must normalize to +0.0.
+	i_neg0 := new_intensity(IntensityConfig{
+		gco2e_per_kwh:   -0.0
+		uncertainty_rel: -0.0
+		region:          Region{
+			code:          'DE'
+			boundary_kind: .grid_zone
+		}
+		window:          win
+		method:          .location_based
+		source_tag:      'grid-feed-v1'
+		max_age_sec:     300
+		observed_at:     t0
+	})!
+	assert !math.signbit(i_neg0.gco2e_per_kwh)
+	assert !math.signbit(i_neg0.uncertainty_rel)
+	op := compute_operational(energy.energy_from_kwh(1.0)!, i_neg0, t0, .require_fresh)!
+	assert !math.signbit(op.gco2e)
+	assert !math.signbit(op.lower_gco2e)
+	assert !math.signbit(op.upper_gco2e)
+
+	// Positive total_embodied_gco2e * (-0.0) produces -0.0 without normalization of m.
+	emb_neg0 := compute_embodied(EmbodiedSpec{
+		total_embodied_gco2e:    1000.0
+		expected_lifespan_sec:   1000.0
+		active_duration_sec:     -0.0
+		reserved_resource_share: 1.0
+		method:                  .time_share
+		assumptions_tag:         'zero-neg'
+	})!
+	assert !math.signbit(emb_neg0.gco2e)
+	assert !math.signbit(emb_neg0.time_ratio)
+}
