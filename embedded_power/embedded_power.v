@@ -555,10 +555,11 @@ pub fn (mut dp DevicePower) destroy() {
 }
 
 // wake_cost maps WakeEvent's energy to resources.CostKind.unavailable when
-// !ev.has_measured_energy, resources.CostKind.estimated when dp is simulated,
-// and resources.CostKind.measured when dp is hardware-backed.
+// !dp.is_valid() (uninitialized, closed, or destroyed) or !ev.has_measured_energy,
+// resources.CostKind.estimated when dp is simulated, and resources.CostKind.measured
+// when dp is hardware-backed.
 pub fn (dp &DevicePower) wake_cost(ev WakeEvent) resources.Cost {
-	if !ev.has_measured_energy {
+	if !dp.is_valid() || !ev.has_measured_energy {
 		return resources.unavailable_cost()
 	}
 	if dp.is_simulated_provider {

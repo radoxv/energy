@@ -526,8 +526,13 @@ pub fn check_quality_equivalence(a bench.QualityObservation, b bench.QualityObse
 		return errors.new_literal(err_quality_mismatch, .conflict, 'both quality observations must be checked and passed')
 	}
 	match policy {
-		.require_both_passed {}
+		.require_both_passed {
+			validate_quality_observation_payload(a)!
+			validate_quality_observation_payload(b)!
+		}
 		.require_digest_match {
+			validate_quality_observation_payload(a)!
+			validate_quality_observation_payload(b)!
 			if !a.has_digest || !b.has_digest || a.output_digest != b.output_digest {
 				return errors.new_literal(err_quality_mismatch, .conflict, 'quality output_digest mismatch')
 			}
@@ -676,6 +681,7 @@ pub fn run_trial(ctx &bctx.Context, mut meter energy.Meter, cfg TrialConfig) !En
 		if !q.checked || !q.passed {
 			return errors.new_literal(err_quality_failed, .conflict, 'trial quality check failed')
 		}
+		validate_quality_observation_payload(q)!
 		gross_j := es.gross_energy.joules()
 		net_j := es.net_energy.joules()
 		gross_jpu := gross_j / f64(work)

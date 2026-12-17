@@ -552,9 +552,15 @@ pub:
 	uncertainty_rel f64
 }
 
-fn compute_average_power(d Domain, e Energy, duration_ns u64) !Power {
+fn compute_average_power(d Domain, q MeasurementQuality, e Energy, duration_ns u64) !Power {
 	if !d.is_valid() {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid sample domain')
+	}
+	if q == .unavailable {
+		return errors.new_literal(err_unavailable, .unavailable, 'unavailable sample quality')
+	}
+	if q == .unset {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'unset sample quality')
 	}
 	if !e.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'invalid sample energy')
@@ -571,12 +577,12 @@ fn compute_average_power(d Domain, e Energy, duration_ns u64) !Power {
 
 // average_power computes net average power (net_energy / duration), requiring duration_ns > 0.
 pub fn (s EnergySample) average_power() !Power {
-	return compute_average_power(s.domain, s.net_energy, s.duration_ns)
+	return compute_average_power(s.domain, s.quality, s.net_energy, s.duration_ns)
 }
 
 // gross_average_power computes gross average power (gross_energy / duration), requiring duration_ns > 0.
 pub fn (s EnergySample) gross_average_power() !Power {
-	return compute_average_power(s.domain, s.gross_energy, s.duration_ns)
+	return compute_average_power(s.domain, s.quality, s.gross_energy, s.duration_ns)
 }
 
 // ScopeTotal holds the non-overlapping aggregate energy across EnergySamples in a
@@ -1120,15 +1126,16 @@ pub fn measure_delta(start Reading, end Reading, idle_power Power, idle_uncertai
 	if policy == .gross_no_idle_subtraction {
 		unc_rel = cal_u
 	} else {
-		abs_g := gross.joules() * cal_u
-		abs_i := idle_e.joules() * idle_uncertainty_rel
-		abs_net := math.sqrt(abs_g * abs_g + abs_i * abs_i)
-		unc_rel = if net.joules() > 0.0 {
-			abs_net / net.joules()
-		} else if abs_net == 0.0 {
-			0.0
+		net_j := net.joules()
+		if net_j > 0.0 {
+			g_ratio := (gross.joules() / net_j) * cal_u
+			i_ratio := (idle_e.joules() / net_j) * idle_uncertainty_rel
+			ratio := math.hypot(g_ratio, i_ratio)
+			unc_rel = if math.is_finite(ratio) { ratio } else { math.nan() }
 		} else {
-			math.nan()
+			has_unc := (gross.joules() > 0.0 && cal_u > 0.0)
+				|| (idle_e.joules() > 0.0 && idle_uncertainty_rel > 0.0)
+			unc_rel = if has_unc { math.nan() } else { 0.0 }
 		}
 	}
 	return EnergySample{
@@ -1147,7 +1154,8 @@ pub fn measure_delta(start Reading, end Reading, idle_power Power, idle_uncertai
 }
 
 // record_sample_to_meters exports sample's net energy (J) and average power (W)
-// to an observe.meters.MeterRegistry.
+// to an observe.meters.MeterRegistry. Note: observe.meters.MeterRegistry exposes
+// single-gauge writes only (gauge_set), so energy_h and power_h are updated sequentially.
 pub fn record_sample_to_meters(reg &meters.MeterRegistry, energy_h meters.GaugeHandle, power_h meters.GaugeHandle, labels []meters.Label, sample EnergySample) ! {
 	if reg == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'nil meter registry')

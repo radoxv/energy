@@ -198,8 +198,10 @@ pub fn (c LoadConfig) validate() ! {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'required_kwh must be finite and >= 0')
 	}
 	dt_h := f64(c.interval_sec) / 3600.0
-	mut min_sum_kwh := 0.0
-	mut max_sum_kwh := 0.0
+	mut min_sum := 0.0
+	mut min_comp := 0.0
+	mut max_sum := 0.0
+	mut max_comp := 0.0
 	for i := 0; i < c.min_kw.len; i++ {
 		lo := c.min_kw[i]
 		hi := c.max_kw[i]
@@ -209,20 +211,43 @@ pub fn (c LoadConfig) validate() ! {
 		if c.kind == .inflexible_base && lo != hi {
 			return errors.new_literal(err_invalid_config, .invalid_input, 'inflexible_base load requires min_kw == max_kw')
 		}
-		min_sum_kwh += lo * dt_h
-		max_sum_kwh += hi * dt_h
-		if !math.is_finite(min_sum_kwh) || !math.is_finite(max_sum_kwh) {
+		t_lo := lo * dt_h
+		t_hi := hi * dt_h
+		s_lo := min_sum + t_lo
+		if math.abs(min_sum) >= math.abs(t_lo) {
+			min_comp += (min_sum - s_lo) + t_lo
+		} else {
+			min_comp += (t_lo - s_lo) + min_sum
+		}
+		min_sum = s_lo
+		s_hi := max_sum + t_hi
+		if math.abs(max_sum) >= math.abs(t_hi) {
+			max_comp += (max_sum - s_hi) + t_hi
+		} else {
+			max_comp += (t_hi - s_hi) + max_sum
+		}
+		max_sum = s_hi
+		if !math.is_finite(min_sum + min_comp) || !math.is_finite(max_sum + max_comp) {
 			return errors.new_literal(err_invalid_config, .invalid_input, 'load integrated kWh overflow')
 		}
 	}
+	min_sum_kwh := min_sum + min_comp
+	max_sum_kwh := max_sum + max_comp
+	n_ops := f64(c.min_kw.len + 2)
+	eps_f64 := 2.220446049250313e-16
 	match c.kind {
 		.inflexible_base {
-			if math.abs(c.required_kwh - min_sum_kwh) > 1e-6 {
+			scale := math.max(min_sum_kwh, c.required_kwh)
+			tol := math.max(math.min(1e-6, scale * 1e-6), n_ops * 4.0 * eps_f64 * scale)
+			if math.abs(c.required_kwh - min_sum_kwh) > tol {
 				return errors.new_literal(err_invalid_config, .invalid_input, 'inflexible_base required_kwh must match sum(min_kw * dt_h)')
 			}
 		}
 		.flexible_shiftable, .curtailable {
-			if c.required_kwh < min_sum_kwh - 1e-9 || c.required_kwh > max_sum_kwh + 1e-9 {
+			tol_lo := math.max(math.min(1e-9, min_sum_kwh * 1e-9), n_ops * 4.0 * eps_f64 * min_sum_kwh)
+			tol_hi := math.max(math.min(1e-9, max_sum_kwh * 1e-9), n_ops * 4.0 * eps_f64 * max_sum_kwh)
+			if (c.required_kwh < min_sum_kwh && (min_sum_kwh - c.required_kwh) > tol_lo)
+				|| (c.required_kwh > max_sum_kwh && (c.required_kwh - max_sum_kwh) > tol_hi) {
 				return errors.new_literal(err_invalid_config, .invalid_input, 'load required_kwh outside interval capacity bounds')
 			}
 		}

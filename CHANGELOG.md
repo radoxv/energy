@@ -4,7 +4,56 @@ All notable changes to `radoxv/energy` are documented in this file.
 
 ## [Unreleased]
 
-- No unreleased changes since `0.3.0`.
+- Hardened numeric scale invariance, provenance fail-closed guards, and primal
+  feasibility/conservation checks across all 8 modules (`energy`, `budget`,
+  `carbon`, `power`, `embedded_power`, `trials`, `grid`, `schedule`):
+  - `energy`: compute `measure_delta` relative uncertainty via ratio-first
+    `math.hypot((gross/net)*cal_u, (idle/net)*idle_u)` and original-factor
+    zero-net checks to prevent overflow (`+Inf`/`NaN`) and subnormal underflow
+    (`0.0`), and enforce fail-closed `.unavailable` / `.unset` quality checks
+    in `EnergySample.average_power()` and `gross_average_power()`.
+  - `energy.budget`: reject non-finite or out-of-physical-range `temp_celsius`
+    in `ThermalState.is_fresh()` when `has_temp == true`.
+  - `energy.carbon`: normalize `-0.0` to `+0.0` in `new_intensity()`,
+    `compute_operational()`, and `compute_embodied()`, avoid underflow on
+    extreme scales via exponent-scaled `math.frexp`/`math.ldexp` arithmetic in
+    `compute_operational()` and `compute_embodied()`, and preserve exact raw
+    extrema while normalizing extreme-scale moments in `aggregate_intensities()`
+    (mapping any Welford moments failure to module-local `err_overflow`, `170311`).
+  - `energy.power`: validate available `ThermalSensor` payloads in
+    `PowerController.status()` and enforce controller `[min_cap_watts,
+    max_cap_watts]` bounds, `enforced` equality, and scale-aware tolerance on
+    provider responses in `restore_power_cap()`.
+  - `energy.embedded_power`: fail closed to `resources.CostKind.unavailable`
+    in `DevicePower.wake_cost()` when `!dp.is_valid()` (uninitialized, closed,
+    or destroyed).
+  - `energy.trials`: validate `QualityObservation.score` payloads in
+    `run_trial()` and `check_quality_equivalence()` (`.require_both_passed` and
+    `.require_digest_match`), and reject any non-zero `required_domain` field
+    under `.allow_different_domain` in `ParetoConfig.validate()`.
+  - `energy.grid`: use Neumaier compensated integration and ULP-floored
+    scale-tight tolerances in `LoadConfig.validate()` so micro-loads cannot
+    over-admit `required_kwh`, large loads stay tight, and exact multi-interval
+    `.inflexible_base` loads are not falsely rejected.
+  - `energy.schedule`: use ULP-floored scale-tight tolerance in
+    `FlexibleJob.validate()`; compute exact IEEE-754 floored sub-interval and
+    tranche capacities (`sub_cap_kwh_floor` via exact 128-bit integer comparator
+    `cmp_cap_exact` / `sub_cap_signed_slack` across all finite `f64` and `u64`
+    durations, including subnormals and `dt_sec > 2^53`) in both
+    `plan_batch_lp()` and `plan_batch_flow()` / `plan_batch_flow_piecewise()` so
+    every bound satisfies `cap_kwh <= (cap_kw * dt_sec) / 3600 < nextafter(cap_kwh, +Inf)`; harden `plan_batch_lp()` with
+    overflow-safe compensated pre-solve capacity checks (exact binary64 slot
+    capacity on dyadic products, e.g. `f64(0.1) + f64(0.2) > f64(0.3)` fails
+    closed with `err_infeasible`, while per-job rated-power checks align with
+    `FlexibleJob.validate()`'s `8*eps` rounding allowance), independent
+    post-solve primal bound/sub-interval capacity and relative cost-sensitivity
+    verification (`err_solver_failed`), zero positive-allocation dust dropping,
+    and `NeumaierSum` conservation/cost totals; harden `plan_batch_flow()` /
+    `plan_batch_flow_piecewise()` with 159-bit compensated cumulative sink usage
+    (`sink_used`), overflow-safe exact binary64 pre-solve aggregate capacity
+    checks, ULP-bounded sub-interval capacity and conservation checks, and
+    per-job relative conservation tolerance
+    `min(conservation_tol_kwh, 1e-9 * job.energy_kwh)`.
 
 ## 0.3.0
 

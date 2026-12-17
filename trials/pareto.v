@@ -312,7 +312,8 @@ pub fn (c ParetoConfig) validate() ! {
 			}
 		}
 		.allow_different_domain {
-			if c.required_domain.is_valid() {
+			if c.required_domain.id != 0 || c.required_domain.kind != .unset
+				|| c.required_domain.parent_id != 0 || c.required_domain.has_parent {
 				return errors.new_literal(err_invalid_config, .invalid_input, 'allow_different_domain forbids setting required_domain')
 			}
 		}

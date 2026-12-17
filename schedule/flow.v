@@ -55,7 +55,8 @@ pub fn (t TariffTranche) validate() ! {
 
 // BatchFlowConfig configures explicit graph bounds, augmentation ceiling (counting
 // both direct 3-hop pushes and Dinic blocking-flow BFS phases), energy conservation
-// tolerance, and optimality verification for plan_batch_flow.
+// tolerance (bounded per job by min(conservation_tol_kwh, 1e-9 * job.energy_kwh)),
+// and optimality verification for plan_batch_flow.
 pub struct BatchFlowConfig {
 pub:
 	max_jobs             int
@@ -90,8 +91,9 @@ pub fn (c BatchFlowConfig) validate() ! {
 }
 
 struct FlowCsrEdge {
-	to  int
-	rev int
+	to       int
+	rev      int
+	sink_idx int = -1
 mut:
 	res f64
 }
@@ -264,9 +266,297 @@ fn (ns NeumaierSum) value() f64 {
 	return ns.sum + (ns.comp + ns.comp2)
 }
 
+fn f64_mantissa_exp(x f64) (u64, int) {
+	bits := math.f64_bits(x)
+	raw_exp := int((bits >> u64(52)) & u64(0x7ff))
+	frac := bits & u64(0x000f_ffff_ffff_ffff)
+	if raw_exp == 0 {
+		return frac, -1074
+	}
+	return (u64(1) << u64(52)) | frac, raw_exp - 1075
+}
+
+fn mul_u64_128(a u64, b u64) (u64, u64) {
+	mask32 := u64(0xffffffff)
+	a0 := a & mask32
+	a1 := a >> u64(32)
+	b0 := b & mask32
+	b1 := b >> u64(32)
+	p00 := a0 * b0
+	p01 := a0 * b1
+	p10 := a1 * b0
+	p11 := a1 * b1
+	mid := (p00 >> u64(32)) + (p01 & mask32) + (p10 & mask32)
+	lo := (p00 & mask32) | (mid << u64(32))
+	hi := p11 + (p01 >> u64(32)) + (p10 >> u64(32)) + (mid >> u64(32))
+	return hi, lo
+}
+
+fn msb_u64(x u64) int {
+	mut v := x
+	mut r := 0
+	if v >= (u64(1) << u64(32)) {
+		v >>= u64(32)
+		r += 32
+	}
+	if v >= (u64(1) << u64(16)) {
+		v >>= u64(16)
+		r += 16
+	}
+	if v >= (u64(1) << u64(8)) {
+		v >>= u64(8)
+		r += 8
+	}
+	if v >= (u64(1) << u64(4)) {
+		v >>= u64(4)
+		r += 4
+	}
+	if v >= (u64(1) << u64(2)) {
+		v >>= u64(2)
+		r += 2
+	}
+	if v >= (u64(1) << u64(1)) {
+		r += 1
+	}
+	return r
+}
+
+fn msb_128(hi u64, lo u64) int {
+	if hi != 0 {
+		return 64 + msb_u64(hi)
+	}
+	return msb_u64(lo)
+}
+
+fn shl_128(hi u64, lo u64, shift int) (u64, u64) {
+	if shift <= 0 {
+		return hi, lo
+	}
+	if shift >= 128 {
+		return u64(0), u64(0)
+	}
+	if shift >= 64 {
+		return lo << u64(shift - 64), u64(0)
+	}
+	s := u64(shift)
+	return (hi << s) | (lo >> (u64(64) - s)), lo << s
+}
+
+fn shr_128(hi u64, lo u64, shift int) (u64, u64) {
+	if shift <= 0 {
+		return hi, lo
+	}
+	if shift >= 128 {
+		return u64(0), u64(0)
+	}
+	if shift >= 64 {
+		return u64(0), hi >> u64(shift - 64)
+	}
+	s := u64(shift)
+	return hi >> s, (lo >> s) | (hi << (u64(64) - s))
+}
+
+// cmp_cap_exact returns the exact mathematical sign of (cap_kw * dt_sec) / 3600 - cap_kwh
+// (+1 if C_exact > cap_kwh, 0 if equal, -1 if C_exact < cap_kwh) using exact 128-bit integer
+// arithmetic across all positive finite f64 inputs (including subnormals) and all u64 dt_sec.
+fn cmp_cap_exact(cap_kw f64, dt_sec u64, cap_kwh f64) int {
+	if cap_kw <= 0.0 || dt_sec == 0 {
+		return if cap_kwh > 0.0 { -1 } else { 0 }
+	}
+	if cap_kwh <= 0.0 {
+		return 1
+	}
+	m_a, e_a := f64_mantissa_exp(cap_kw)
+	m_c, e_c := f64_mantissa_exp(cap_kwh)
+	p1_hi, p1_lo := mul_u64_128(m_a, dt_sec)
+	p2_lo := m_c * u64(225)
+	msb1 := msb_128(p1_hi, p1_lo)
+	msb2 := msb_u64(p2_lo)
+	log1 := e_a + msb1
+	log2 := e_c + 4 + msb2
+	if log1 != log2 {
+		return if log1 > log2 { 1 } else { -1 }
+	}
+	a_hi, a_lo := shl_128(p1_hi, p1_lo, 127 - msb1)
+	b_hi, b_lo := shl_128(u64(0), p2_lo, 127 - msb2)
+	if a_hi != b_hi {
+		return if a_hi > b_hi { 1 } else { -1 }
+	}
+	if a_lo != b_lo {
+		return if a_lo > b_lo { 1 } else { -1 }
+	}
+	return 0
+}
+
+// sub_cap_signed_slack returns (signed_slack, exact) where signed_slack = C_exact - cap_kwh
+// = (cap_kw * dt_sec - cap_kwh * 3600) / 3600 using exact 128-bit integer arithmetic across
+// the full finite f64 range (including subnormals) and all u64 dt_sec (including > 2^53).
+// When the true non-zero residual underflows below 2^-1074 or overflows max_f64, exact is false
+// and signed_slack preserves the exact sign at +-min_subnormal or +-max_f64.
+fn sub_cap_signed_slack(cap_kw f64, dt_sec u64, cap_kwh f64) (f64, bool) {
+	if cap_kw <= 0.0 || dt_sec == 0 || !math.is_finite(cap_kwh) {
+		return 0.0, true
+	}
+	if cap_kwh <= 0.0 {
+		tiny := math.nextafter(0.0, 1.0)
+		if cmp_cap_exact(cap_kw, dt_sec, tiny) < 0 {
+			return tiny, false
+		}
+		if cmp_cap_exact(cap_kw, dt_sec, math.max_f64) > 0 {
+			return math.max_f64, false
+		}
+		return sub_cap_kwh_floor(cap_kw, dt_sec), true
+	}
+	m_a, e_a := f64_mantissa_exp(cap_kw)
+	m_c, e_c := f64_mantissa_exp(cap_kwh)
+	p1_hi, p1_lo := mul_u64_128(m_a, dt_sec)
+	p2_lo := m_c * u64(225)
+	msb1 := msb_128(p1_hi, p1_lo)
+	msb2 := msb_u64(p2_lo)
+	log1 := e_a + msb1
+	log2 := e_c + 4 + msb2
+	a_hi, a_lo := shl_128(p1_hi, p1_lo, 127 - msb1)
+	b_hi, b_lo := shl_128(u64(0), p2_lo, 127 - msb2)
+	mut cmp := 0
+	if log1 != log2 {
+		cmp = if log1 > log2 { 1 } else { -1 }
+	} else if a_hi != b_hi {
+		cmp = if a_hi > b_hi { 1 } else { -1 }
+	} else if a_lo != b_lo {
+		cmp = if a_lo > b_lo { 1 } else { -1 }
+	}
+	if cmp == 0 {
+		return 0.0, true
+	}
+	big_log := if cmp > 0 { log1 } else { log2 }
+	sml_log := if cmp > 0 { log2 } else { log1 }
+	big_hi := if cmp > 0 { a_hi } else { b_hi }
+	big_lo := if cmp > 0 { a_lo } else { b_lo }
+	sml_hi := if cmp > 0 { b_hi } else { a_hi }
+	sml_lo := if cmp > 0 { b_lo } else { a_lo }
+	shift := big_log - sml_log
+	s_hi, s_lo := shr_128(sml_hi, sml_lo, shift)
+	borrow := if big_lo < s_lo { u64(1) } else { u64(0) }
+	d_lo := big_lo - s_lo
+	d_hi := big_hi - s_hi - borrow
+	d_msb := msb_128(d_hi, d_lo)
+	n_hi, _ := shl_128(d_hi, d_lo, 127 - d_msb)
+	diff_log := big_log - 127 + d_msb
+	// Detect |C_exact - cap_kwh| < 2^-1074 before rounding so residuals in (0.5*m, m)
+	// such as 5m * 1200s floored to m (residual 2m/3) report exact=false rather than (m, true).
+	if diff_log < -1063 || (diff_log == -1063 && n_hi < (u64(225) << u64(56))) {
+		tiny := math.nextafter(0.0, 1.0)
+		return if cmp < 0 { -tiny } else { tiny }, false
+	}
+	res := math.ldexp(f64(n_hi) / 225.0, big_log + d_msb - 194)
+	if !math.is_finite(res) {
+		return if cmp < 0 { -math.max_f64 } else { math.max_f64 }, false
+	}
+	if res == 0.0 {
+		tiny := math.nextafter(0.0, 1.0)
+		return if cmp < 0 { -tiny } else { tiny }, false
+	}
+	return if cmp < 0 { -res } else { res }, true
+}
+
+// sub_cap_kwh_floor computes the exact largest representable f64 <= (cap_kw * dt_sec) / 3600
+// (or +Inf if true capacity strictly exceeds max_f64) by refining in both directions against
+// the exact 128-bit integer comparator cmp_cap_exact. Guarantees every sub-interval, tranche,
+// and per-job variable capacity satisfies cand <= C_exact < nextafter(cand, +Inf).
+fn sub_cap_kwh_floor(cap_kw f64, dt_sec u64) f64 {
+	if !math.is_finite(cap_kw) || cap_kw <= 0.0 || dt_sec == 0 {
+		return cap_kw * (f64(dt_sec) / 3600.0)
+	}
+	if cmp_cap_exact(cap_kw, dt_sec, math.max_f64) > 0 {
+		return math.inf(1)
+	}
+	mut cand := cap_kw * (f64(dt_sec) / 3600.0)
+	if !math.is_finite(cand) {
+		cand = math.max_f64
+	} else if cand <= 0.0 {
+		min_sub := math.nextafter(0.0, 1.0)
+		if cmp_cap_exact(cap_kw, dt_sec, min_sub) < 0 {
+			return 0.0
+		}
+		cand = min_sub
+	}
+	for _ in 0 .. 16 {
+		if cand <= 0.0 || cmp_cap_exact(cap_kw, dt_sec, cand) >= 0 {
+			break
+		}
+		cand = math.nextafter(cand, 0.0)
+	}
+	for _ in 0 .. 16 {
+		if cand >= math.max_f64 {
+			break
+		}
+		nxt := math.nextafter(cand, math.max_f64)
+		if cmp_cap_exact(cap_kw, dt_sec, nxt) >= 0 {
+			cand = nxt
+		} else {
+			break
+		}
+	}
+	if cand > 0.0 && cmp_cap_exact(cap_kw, dt_sec, cand) < 0 {
+		return math.nan()
+	}
+	return cand
+}
+
+fn sub_cap_error_bound(cap_kw f64, dt_sec u64, cap_kwh f64) f64 {
+	slack, exact := sub_cap_signed_slack(cap_kw, dt_sec, cap_kwh)
+	if slack <= 0.0 {
+		return 0.0
+	}
+	if !exact || slack >= math.max_f64 {
+		return slack
+	}
+	// f64(n_hi) / 225.0 can round down by up to 1.5 ULPs (u64->f64, /225, and n_lo truncation);
+	// stepping up 2 ULPs guarantees a strictly conservative upper bound >= C_exact - cap_kwh.
+	u1 := math.nextafter(slack, math.max_f64)
+	return if u1 < math.max_f64 { math.nextafter(u1, math.max_f64) } else { u1 }
+}
+
+// neumaier_conservative_rem derives a strictly conservative f64 remainder <= (cap - used)
+// directly from the original capacity minus the 159-bit cumulative usage expansion,
+// avoiding compounding downward rounding across sequential pushes.
+fn neumaier_conservative_rem(cap f64, used NeumaierSum) f64 {
+	s1, e1 := two_sum(cap, -used.sum)
+	s2, e2 := two_sum(s1, -used.comp)
+	t1, te1 := two_sum(e1, e2)
+	tail, te2 := two_sum(t1, -used.comp2)
+	rem, r_err := two_sum(s2, tail)
+	if rem <= 0.0 {
+		return 0.0
+	}
+	err_sum := r_err + te1 + te2
+	if err_sum < used.max_abs_error() {
+		floored := math.nextafter(rem, 0.0)
+		return if floored > 0.0 { floored } else { 0.0 }
+	}
+	return rem
+}
+
 // apply_flow_push updates a forward/reverse residual edge pair and fails closed if
 // IEEE-754 rounding drops a material push (> push_loss_tol) without advancing residuals.
-fn apply_flow_push(mut edges []FlowCsrEdge, ei int, ri int, push f64, push_loss_tol f64) ! {
+// For sink arcs (edges[ei].sink_idx >= 0), cumulative flow is maintained in a 159-bit
+// NeumaierSum and the forward remainder is derived conservatively from original capacity.
+fn apply_flow_push(mut edges []FlowCsrEdge, ei int, ri int, sink_specs []FlowSinkSpec, mut sink_used []NeumaierSum, push f64, push_loss_tol f64) ! {
+	ti := edges[ei].sink_idx
+	if ti >= 0 {
+		sink_used[ti].add(push)
+		new_fwd := neumaier_conservative_rem(sink_specs[ti].cap, sink_used[ti])
+		new_rev := sink_used[ti].value()
+		if new_fwd < 0.0 || !math.is_finite(new_fwd) || !math.is_finite(new_rev) {
+			return errors.new_literal(err_solver_failed, .internal, 'batch flow invalid sink residual update')
+		}
+		if sink_used[ti].max_abs_error() > push_loss_tol {
+			return errors.new_literal(err_solver_failed, .internal, 'batch flow sink precision exhausted during residual update')
+		}
+		edges[ei].res = new_fwd
+		edges[ri].res = new_rev
+		return
+	}
 	old_fwd := edges[ei].res
 	old_rev := edges[ri].res
 	new_fwd := old_fwd - push
@@ -281,30 +571,29 @@ fn apply_flow_push(mut edges []FlowCsrEdge, ei int, ri int, push f64, push_loss_
 	edges[ri].res = new_rev
 }
 
-fn flow_dinic_dfs(mut edges []FlowCsrEdge, edge_end []int, u int, snk int, pushed f64, level []int, mut cur []int, push_loss_tol f64) !f64 {
+fn flow_dinic_dfs(mut edges []FlowCsrEdge, edge_end []int, u int, snk int, pushed f64, level []int, mut cur []int, sink_specs []FlowSinkSpec, mut sink_used []NeumaierSum, push_loss_tol f64) !f64 {
 	if u == snk || pushed <= 0.0 {
 		return pushed
 	}
-	mut remaining := pushed
 	mut committed := NeumaierSum{}
 	lim := edge_end[u]
 	for cur[u] < lim {
+		rem_avail := -committed.diff_from(pushed)
+		if rem_avail <= 0.0 {
+			return pushed
+		}
 		ei := cur[u]
 		e := edges[ei]
 		if e.res > 0.0 && level[e.to] == level[u] + 1 {
-			avail := if remaining < e.res { remaining } else { e.res }
+			avail := if rem_avail < e.res { rem_avail } else { e.res }
 			if avail > 0.0 {
 				tr := flow_dinic_dfs(mut edges, edge_end, e.to, snk, avail, level, mut cur,
-					push_loss_tol)!
+					sink_specs, mut sink_used, push_loss_tol)!
 				if tr > 0.0 {
-					apply_flow_push(mut edges, ei, e.rev, tr, push_loss_tol)!
-					new_rem := remaining - tr
-					if new_rem == remaining && tr > push_loss_tol {
-						return errors.new_literal(err_solver_failed, .internal, 'batch flow numerical precision exhausted in dfs accumulator')
-					}
-					remaining = new_rem
+					apply_flow_push(mut edges, ei, e.rev, sink_specs, mut sink_used, tr,
+						push_loss_tol)!
 					committed.add(tr)
-					if remaining <= 0.0 {
+					if -committed.diff_from(pushed) <= 0.0 {
 						return pushed
 					}
 				}
@@ -764,8 +1053,8 @@ fn solve_batch_flow_csr(ctx &bctx.Context, planner Planner, jobs []FlexibleJob, 
 			if cap_kw <= 0.0 {
 				continue
 			}
-			dt_h := f64(u64(sub_end[k]) - u64(sub_start[k])) / 3600.0
-			max_e := cap_kw * dt_h
+			dt_sec := u64(sub_end[k]) - u64(sub_start[k])
+			max_e := sub_cap_kwh_floor(cap_kw, dt_sec)
 			if !math.is_finite(max_e) {
 				return errors.new_literal(err_solver_failed, .internal, 'non-finite batch flow variable bound')
 			}
@@ -816,6 +1105,11 @@ fn solve_batch_flow_csr(ctx &bctx.Context, planner Planner, jobs []FlexibleJob, 
 	defer {
 		unsafe { sub_phys_cap.free() }
 	}
+	mut sub_cap_err := []f64{len: n_active, init: 0.0}
+	unsafe { sub_cap_err.flags.set(.noslices) }
+	defer {
+		unsafe { sub_cap_err.free() }
+	}
 	for k := 0; k < n_subs; k++ {
 		aid := sub_active_id[k]
 		if aid < 0 {
@@ -823,8 +1117,8 @@ fn solve_batch_flow_csr(ctx &bctx.Context, planner Planner, jobs []FlexibleJob, 
 		}
 		si := sub_slot[k]
 		slot := forecast.slots[si]
-		dt_h := f64(u64(sub_end[k]) - u64(sub_start[k])) / 3600.0
-		phys_cap := slot.available_capacity_kw * dt_h
+		dt_sec := u64(sub_end[k]) - u64(sub_start[k])
+		phys_cap := sub_cap_kwh_floor(slot.available_capacity_kw, dt_sec)
 		if !math.is_finite(phys_cap) {
 			return errors.new_literal(err_solver_failed, .internal, 'non-finite batch flow physical capacity bound')
 		}
@@ -833,9 +1127,10 @@ fn solve_batch_flow_csr(ctx &bctx.Context, planner Planner, jobs []FlexibleJob, 
 		sub_node := 1 + n_jobs + aid
 		if slot_tranche_cnt[si] > 0 {
 			mut sum_cap := NeumaierSum{}
+			mut err_acc := NeumaierSum{}
 			for ti := tr_off[si]; ti < tr_off[si + 1]; ti++ {
 				tr := tr_sorted[ti]
-				mut t_cap := tr.capacity_kw * dt_h
+				mut t_cap := sub_cap_kwh_floor(tr.capacity_kw, dt_sec)
 				ucost := planner.cost.carbon_weight * eff_i +
 					planner.cost.energy_cost_weight * tr.price_per_kwh
 				if !math.is_finite(t_cap) || !math.is_finite(ucost) {
@@ -848,6 +1143,9 @@ fn solve_batch_flow_csr(ctx &bctx.Context, planner Planner, jobs []FlexibleJob, 
 					t_cap = math.max(0.0, -sum_cap.diff_from(phys_cap) - sum_cap.max_abs_error())
 				}
 				sum_cap.add(t_cap)
+				if dt_sec % u64(225) != 0 {
+					err_acc.add(sub_cap_error_bound(tr.capacity_kw, dt_sec, t_cap))
+				}
 				sink_specs << FlowSinkSpec{
 					sub_node:    sub_node
 					slot_index:  si
@@ -857,6 +1155,7 @@ fn solve_batch_flow_csr(ctx &bctx.Context, planner Planner, jobs []FlexibleJob, 
 				}
 			}
 			sub_agg_cap[aid] = sum_cap
+			sub_cap_err[aid] = err_acc.value() + err_acc.max_abs_error() + sum_cap.max_abs_error()
 		} else {
 			price := if slot.has_price { slot.price_per_kwh } else { 0.0 }
 			ucost := planner.cost.carbon_weight * eff_i + planner.cost.energy_cost_weight * price
@@ -866,6 +1165,11 @@ fn solve_batch_flow_csr(ctx &bctx.Context, planner Planner, jobs []FlexibleJob, 
 			mut phys_sum := NeumaierSum{}
 			phys_sum.add(phys_cap)
 			sub_agg_cap[aid] = phys_sum
+			sub_cap_err[aid] = if dt_sec % u64(225) != 0 {
+				sub_cap_error_bound(slot.available_capacity_kw, dt_sec, phys_cap)
+			} else {
+				0.0
+			}
 			sink_specs << FlowSinkSpec{
 				sub_node:    sub_node
 				slot_index:  si
@@ -877,10 +1181,50 @@ fn solve_batch_flow_csr(ctx &bctx.Context, planner Planner, jobs []FlexibleJob, 
 	}
 	sort_sink_specs_asc(mut sink_specs)
 
+	// Pre-solve compensated aggregate demand vs capacity check with saturation against f64 overflow.
+	mut total_job_demand := NeumaierSum{}
+	for j := 0; j < n_jobs; j++ {
+		total_job_demand.add(jobs[j].energy_kwh)
+	}
+	tot_dem_val := total_job_demand.value()
+	mut total_sub_cap := NeumaierSum{}
+	mut tot_cap_err := NeumaierSum{}
+	mut tot_covered := !math.is_finite(tot_dem_val)
+	for aid := 0; aid < n_active && !tot_covered; aid++ {
+		agg_v := sub_agg_cap[aid].value()
+		if agg_v > tot_dem_val && total_job_demand.diff_from_sum(sub_agg_cap[aid]) <= 0.0 {
+			tot_covered = true
+			break
+		}
+		total_sub_cap.add(sub_agg_cap[aid].sum)
+		total_sub_cap.add(sub_agg_cap[aid].comp)
+		total_sub_cap.add(sub_agg_cap[aid].comp2)
+		tot_cap_err.add(sub_cap_err[aid])
+		if !math.is_finite(total_sub_cap.value())
+			|| total_job_demand.diff_from_sum(total_sub_cap) <= 0.0 {
+			tot_covered = true
+		}
+	}
+	if !tot_covered {
+		tot_err_ub := tot_cap_err.value() + tot_cap_err.max_abs_error()
+		tot_shortfall := total_job_demand.diff_from_sum(total_sub_cap) - total_job_demand.max_abs_error() - total_sub_cap.max_abs_error() - tot_err_ub
+		if !math.is_finite(tot_shortfall) {
+			return errors.new_literal(err_solver_failed, .internal, 'non-finite batch flow aggregate capacity check')
+		}
+		if tot_shortfall > 0.0 {
+			return errors.new_literal(err_infeasible, .conflict, 'batch flow total demand exceeds available slot capacity')
+		}
+	}
+
 	mut sink_fwd_ei := []int{len: sink_specs.len, init: -1}
 	unsafe { sink_fwd_ei.flags.set(.noslices) }
 	defer {
 		unsafe { sink_fwd_ei.free() }
+	}
+	mut sink_used := []NeumaierSum{len: sink_specs.len, init: NeumaierSum{}}
+	unsafe { sink_used.flags.set(.noslices) }
+	defer {
+		unsafe { sink_used.free() }
 	}
 
 	mut level := []int{len: n_nodes, init: -1}
@@ -931,9 +1275,10 @@ fn solve_batch_flow_csr(ctx &bctx.Context, planner Planner, jobs []FlexibleJob, 
 			edge_end[u]++
 			edge_end[snk]++
 			edges[ei] = FlowCsrEdge{
-				to:  snk
-				rev: ri
-				res: sp.cap
+				to:       snk
+				rev:      ri
+				sink_idx: ti
+				res:      sp.cap
 			}
 			edges[ri] = FlowCsrEdge{
 				to:  u
@@ -971,9 +1316,11 @@ fn solve_batch_flow_csr(ctx &bctx.Context, planner Planner, jobs []FlexibleJob, 
 				if augmentations > cfg.max_augmentations {
 					return errors.new_literal(err_solver_failed, .internal, 'batch flow solver exceeded max_augmentations')
 				}
-				apply_flow_push(mut edges, src_ei, edges[src_ei].rev, push, push_loss_tol)!
-				apply_flow_push(mut edges, fwd_js, rev_ei, push, push_loss_tol)!
-				apply_flow_push(mut edges, ei, ri, push, push_loss_tol)!
+				apply_flow_push(mut edges, src_ei, edges[src_ei].rev, sink_specs, mut sink_used,
+					push, push_loss_tol)!
+				apply_flow_push(mut edges, fwd_js, rev_ei, sink_specs, mut sink_used, push,
+					push_loss_tol)!
+				apply_flow_push(mut edges, ei, ri, sink_specs, mut sink_used, push, push_loss_tol)!
 				rem_sub = edges[ei].res
 			}
 			if rem_sub > 0.0 {
@@ -1028,7 +1375,7 @@ fn solve_batch_flow_csr(ctx &bctx.Context, planner Planner, jobs []FlexibleJob, 
 				cur[v] = off[v]
 			}
 			pushed := flow_dinic_dfs(mut edges, edge_end, src, snk, rem_now, level, mut cur,
-				push_loss_tol)!
+				sink_specs, mut sink_used, push_loss_tol)!
 			if pushed <= 0.0 {
 				break
 			}
@@ -1047,10 +1394,13 @@ fn solve_batch_flow_csr(ctx &bctx.Context, planner Planner, jobs []FlexibleJob, 
 	defer {
 		unsafe { sub_out_sums.free() }
 	}
+	eps_f64 := 2.220446049250313e-16
 	for i := 0; i < n_js; i++ {
 		e := edges[js_edges[i]]
 		flow := edges[e.rev].res
-		if !math.is_finite(flow) || flow < 0.0 || flow - js_cap[i] > cfg.conservation_tol_kwh {
+		arc_tol := math.min(cfg.conservation_tol_kwh, math.max(js_cap[i] * 1e-12,
+			8.0 * eps_f64 * js_cap[i]))
+		if !math.is_finite(flow) || flow < 0.0 || flow - js_cap[i] > arc_tol {
 			return errors.new_literal(err_solver_failed, .internal, 'batch flow primal arc bound violated')
 		}
 		aid := e.to - 1 - n_jobs
@@ -1061,13 +1411,19 @@ fn solve_batch_flow_csr(ctx &bctx.Context, planner Planner, jobs []FlexibleJob, 
 		if ei < 0 {
 			continue
 		}
-		out_flow := edges[edges[ei].rev].res
+		su := sink_used[ti]
+		out_flow := su.value()
+		sp_cap := sink_specs[ti].cap
+		sink_tol := math.min(cfg.conservation_tol_kwh, math.max(sp_cap * 1e-12,
+			8.0 * eps_f64 * sp_cap))
 		if !math.is_finite(out_flow) || out_flow < 0.0
-			|| out_flow - sink_specs[ti].cap > cfg.conservation_tol_kwh {
+			|| su.diff_from(sp_cap) + su.max_abs_error() > sink_tol {
 			return errors.new_literal(err_solver_failed, .internal, 'batch flow sink arc bound violated')
 		}
 		aid := sink_specs[ti].sub_node - 1 - n_jobs
-		sub_out_sums[aid].add(out_flow)
+		sub_out_sums[aid].add(su.sum)
+		sub_out_sums[aid].add(su.comp)
+		sub_out_sums[aid].add(su.comp2)
 	}
 	for aid := 0; aid < n_active; aid++ {
 		phys_lim := sub_phys_cap[aid]
@@ -1080,16 +1436,22 @@ fn solve_batch_flow_csr(ctx &bctx.Context, planner Planner, jobs []FlexibleJob, 
 		excess_in_agg := sub_sums[aid].diff_from_sum(agg_lim)
 		excess_out_agg := sub_out_sums[aid].diff_from_sum(agg_lim)
 		sub_imbalance := math.abs(sub_sums[aid].diff_from_sum(sub_out_sums[aid])) + err_in + err_out
+		out_tol := f64(n_jobs + 2) * 4.0 * eps_f64 * phys_lim
+		cap_tol := math.min(cfg.conservation_tol_kwh, out_tol)
+		agg_val := agg_lim.value()
+		agg_out_tol := f64(n_jobs + 2) * 4.0 * eps_f64 * agg_val
+		agg_cap_tol := math.min(cfg.conservation_tol_kwh, agg_out_tol)
+		imb_tol := math.max(math.min(cfg.conservation_tol_kwh, phys_lim * 1e-12), out_tol)
 		if !math.is_finite(excess_in_phys) || !math.is_finite(excess_out_phys)
 			|| !math.is_finite(excess_in_agg) || !math.is_finite(excess_out_agg)
 			|| !math.is_finite(sub_imbalance)
-			|| excess_in_phys + err_in > cfg.conservation_tol_kwh
-			|| excess_out_phys + err_out > cfg.conservation_tol_kwh
-			|| excess_in_agg + err_in + err_agg > cfg.conservation_tol_kwh
-			|| excess_out_agg + err_out + err_agg > cfg.conservation_tol_kwh {
+			|| excess_in_phys + err_in > cap_tol
+			|| excess_out_phys + err_out > out_tol
+			|| excess_in_agg + err_in + err_agg > agg_cap_tol
+			|| excess_out_agg + err_out + err_agg > agg_out_tol {
 			return errors.new_literal(err_solver_failed, .internal, 'batch flow sub-interval capacity violated')
 		}
-		if sub_imbalance > cfg.conservation_tol_kwh {
+		if sub_imbalance > imb_tol {
 			return errors.new_literal(err_solver_failed, .internal, 'batch flow sub-interval flow conservation violated')
 		}
 	}
@@ -1142,8 +1504,12 @@ fn solve_batch_flow_csr(ctx &bctx.Context, planner Planner, jobs []FlexibleJob, 
 		alloc_job_sums[cur_job].add(al.energy_kwh)
 	}
 
-	// Verify job energy conservation directly from the emitted public allocations via 3-word expansion.
+	// Verify job energy conservation directly from the emitted public allocations via 3-word expansion,
+	// enforcing both cfg.conservation_tol_kwh and per-job relative tolerance (1e-9 * energy_kwh) so
+	// infeasible small-scale jobs cannot slip under a coarse absolute tolerance.
 	mut max_res := 0.0
+	mut violated_infeasible := false
+	mut violated_conservation := false
 	for j := 0; j < n_jobs; j++ {
 		res := math.abs(alloc_job_sums[j].diff_from(jobs[j].energy_kwh)) +
 			alloc_job_sums[j].max_abs_error()
@@ -1153,17 +1519,24 @@ fn solve_batch_flow_csr(ctx &bctx.Context, planner Planner, jobs []FlexibleJob, 
 		if res > max_res {
 			max_res = res
 		}
-	}
-	if max_res > cfg.conservation_tol_kwh {
-		mut max_unmet := 0.0
-		for j := 0; j < n_jobs; j++ {
-			if edges[off[src] + j].res > max_unmet {
-				max_unmet = edges[off[src] + j].res
+		rel_tol := jobs[j].energy_kwh * 1e-9
+		job_tol := if rel_tol < cfg.conservation_tol_kwh {
+			rel_tol
+		} else {
+			cfg.conservation_tol_kwh
+		}
+		if res > job_tol {
+			if edges[off[src] + j].res > job_tol {
+				violated_infeasible = true
+			} else {
+				violated_conservation = true
 			}
 		}
-		if max_unmet > cfg.conservation_tol_kwh {
-			return errors.new_literal(err_infeasible, .conflict, 'batch flow problem is infeasible')
-		}
+	}
+	if violated_infeasible {
+		return errors.new_literal(err_infeasible, .conflict, 'batch flow problem is infeasible')
+	}
+	if violated_conservation {
 		return errors.new_literal(err_solver_failed, .internal, 'batch flow energy conservation residual exceeded tolerance')
 	}
 
@@ -1182,11 +1555,16 @@ fn solve_batch_flow_csr(ctx &bctx.Context, planner Planner, jobs []FlexibleJob, 
 		if ei < 0 {
 			continue
 		}
-		flow := edges[edges[ei].rev].res
-		if flow > 0.0 {
+		su := sink_used[ti]
+		if su.value() > 0.0 {
 			sp := sink_specs[ti]
-			total_carbon.add(flow * forecast.slots[sp.slot_index].gco2e_per_kwh)
-			total_cost.add(flow * sp.cost)
+			slot_g := forecast.slots[sp.slot_index].gco2e_per_kwh
+			total_carbon.add(su.sum * slot_g)
+			total_carbon.add(su.comp * slot_g)
+			total_carbon.add(su.comp2 * slot_g)
+			total_cost.add(su.sum * sp.cost)
+			total_cost.add(su.comp * sp.cost)
+			total_cost.add(su.comp2 * sp.cost)
 		}
 	}
 	final_carbon := total_carbon.value()

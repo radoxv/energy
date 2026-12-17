@@ -2059,3 +2059,180 @@ fn test_pareto_report_bridge_unsorted_variable_work_merge_sizes() ! {
 		assert math.abs(c_max.latency_ns - exp_max) < 1e-12
 	}
 }
+
+fn test_run_trial_rejects_non_finite_quality_score_and_pareto_rejects_dirty_domain() ! {
+	d := energy.new_domain(1, .package, 0, false)!
+	unit := bench.new_functional_unit(1, 'ops')!
+	name := bench.new_label('bad-q-score')!
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+
+	samples := make_pair_samples(2, 1_000_000_000, 1_000_000_000, 100, .direct_calibrated)
+	mut work := []u64{len: 2, init: u64(10)}
+	unsafe { work.flags.set(.noslices) }
+	mut quals_nan := []bench.QualityObservation{cap: 2}
+	unsafe { quals_nan.flags.set(.noslices) }
+	quals_nan << bench.QualityObservation{
+		checked:   true
+		passed:    true
+		has_score: true
+		score:     math.nan()
+	}
+	quals_nan << bench.QualityObservation{
+		checked:   true
+		passed:    true
+		has_score: true
+		score:     0.95
+	}
+	defer {
+		unsafe {
+			samples.free()
+			work.free()
+			quals_nan.free()
+		}
+	}
+	mut st := StubTrialState{
+		samples:     samples
+		work_values: work
+		qualities:   quals_nan
+	}
+	mut m := make_trial_meter(d, &st)!
+	cfg := TrialConfig{
+		name:                 name
+		scope_domain:         d
+		unit:                 unit
+		warmup_runs:          0
+		measured_runs:        2
+		idle_policy:          .none_gross
+		explicit_idle_watts:  0.0
+		idle_runs:            0
+		idle_uncertainty_rel: 0.0
+		meter_quality_policy: .require_direct
+		ci_level:             0.95
+		ci_method:            .student_t
+		ci_estimator:         .mean
+		ci_seed:              check.Seed{}
+		ci_resamples:         0
+		workload_fn:          stub_trial_workload
+		quality_fn:           stub_trial_quality
+		user_data:            voidptr(&st)
+	}
+	if mut rep := run_trial(&ctx, mut m, cfg) {
+		rep.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+
+	// Malformed score on a later repetition (i == 1) and absent-score with non-zero payload must also fail.
+	samples2 := make_pair_samples(2, 1_000_000_000, 1_000_000_000, 100, .direct_calibrated)
+	mut quals_late := []bench.QualityObservation{cap: 2}
+	unsafe { quals_late.flags.set(.noslices) }
+	quals_late << bench.QualityObservation{
+		checked:   true
+		passed:    true
+		has_score: true
+		score:     0.95
+	}
+	quals_late << bench.QualityObservation{
+		checked:   true
+		passed:    true
+		has_score: false
+		score:     0.5
+	}
+	defer {
+		unsafe {
+			samples2.free()
+			quals_late.free()
+		}
+	}
+	mut st2 := StubTrialState{
+		samples:     samples2
+		work_values: work
+		qualities:   quals_late
+	}
+	mut m2 := make_trial_meter(d, &st2)!
+	cfg2 := TrialConfig{
+		...cfg
+		user_data: voidptr(&st2)
+	}
+	if mut rep := run_trial(&ctx, mut m2, cfg2) {
+		rep.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+
+	// check_quality_equivalence must reject NaN score payloads under .require_both_passed and .require_digest_match.
+	q_clean := bench.QualityObservation{
+		checked:       true
+		passed:        true
+		has_digest:    true
+		output_digest: u64(0x42)
+		has_score:     true
+		score:         0.99
+	}
+	q_nan_digest := bench.QualityObservation{
+		checked:       true
+		passed:        true
+		has_digest:    true
+		output_digest: u64(0x42)
+		has_score:     true
+		score:         math.nan()
+	}
+	if _ := check_quality_equivalence(q_clean, q_nan_digest, .require_both_passed, 0.0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+	if _ := check_quality_equivalence(q_clean, q_nan_digest, .require_digest_match, 0.0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+
+	// ParetoConfig with allow_different_domain must reject any non-zero required_domain field independently.
+	dirty_domains := [
+		energy.Domain{
+			id: 1
+		},
+		energy.Domain{
+			kind: .package
+		},
+		energy.Domain{
+			parent_id: 2
+		},
+		energy.Domain{
+			has_parent: true
+		},
+	]
+	defer {
+		unsafe { dirty_domains.free() }
+	}
+	for dd in dirty_domains {
+		bad_pcfg := ParetoConfig{
+			energy_basis:          .gross
+			energy_estimator:      .mean
+			latency_stat:          .mean_ns_per_unit
+			unit:                  unit
+			domain_match_policy:   .allow_different_domain
+			required_domain:       dd
+			meter_quality_policy:  .require_direct
+			quality_gate_policy:   .require_passed
+			quality_filter_action: .exclude_ineligible
+			duplicate_policy:      .keep_all
+		}
+		if _ := bad_pcfg.validate() {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_invalid_config
+			errors.destroy_error(err)
+		}
+	}
+}

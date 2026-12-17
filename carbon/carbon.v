@@ -202,8 +202,8 @@ mut:
 pub fn new_intensity(cfg IntensityConfig) !Intensity {
 	cfg.validate()!
 	return Intensity{
-		gco2e_per_kwh:   cfg.gco2e_per_kwh
-		uncertainty_rel: cfg.uncertainty_rel
+		gco2e_per_kwh:   if cfg.gco2e_per_kwh == 0.0 { 0.0 } else { cfg.gco2e_per_kwh }
+		uncertainty_rel: if cfg.uncertainty_rel == 0.0 { 0.0 } else { cfg.uncertainty_rel }
 		boundary_kind:   cfg.region.boundary_kind
 		window:          cfg.window
 		method:          cfg.method
@@ -404,6 +404,21 @@ pub:
 	method                AccountingMethod
 }
 
+fn scaled_mul_div(a f64, b f64, d f64) f64 {
+	ma, ea := math.frexp(a)
+	mb, eb := math.frexp(b)
+	md, ed := math.frexp(d)
+	return math.ldexp((ma * mb) / md, ea + eb - ed)
+}
+
+fn scaled_mul3_div(a f64, b f64, c f64, d f64) f64 {
+	ma, ea := math.frexp(a)
+	mb, eb := math.frexp(b)
+	mc, ec := math.frexp(c)
+	md, ed := math.frexp(d)
+	return math.ldexp(((ma * mb) / md) * mc, ea + eb + ec - ed)
+}
+
 // compute_operational calculates operational emissions E(kWh) * I(gCO2e/kWh) with freshness check.
 pub fn compute_operational(usage energy.Energy, intensity Intensity, as_of clock.Timestamp, policy FreshnessPolicy) !OperationalEmissions {
 	if !usage.is_valid() || !intensity.is_valid() || !as_of.is_valid() || policy == .unset {
@@ -413,8 +428,16 @@ pub fn compute_operational(usage energy.Energy, intensity Intensity, as_of clock
 	if policy == .require_fresh && !fresh {
 		return errors.new_literal(err_stale_intensity, .unavailable, 'carbon intensity is stale')
 	}
+	e_j := usage.joules()
 	e_kwh := usage.kwh()
-	gco2e := e_kwh * intensity.gco2e_per_kwh
+	direct_gco2e := e_kwh * intensity.gco2e_per_kwh
+	raw_gco2e := if e_j > 0.0 && intensity.gco2e_per_kwh > 0.0
+		&& (e_kwh < 1e-307 || direct_gco2e < 1e-307) {
+		scaled_mul_div(e_j, intensity.gco2e_per_kwh, energy.joules_per_kwh)
+	} else {
+		direct_gco2e
+	}
+	gco2e := if raw_gco2e == 0.0 { 0.0 } else { raw_gco2e }
 	half_band := gco2e * intensity.uncertainty_rel
 	lower := if gco2e > half_band { gco2e - half_band } else { 0.0 }
 	upper := gco2e + half_band
@@ -446,7 +469,13 @@ pub fn compute_embodied(spec EmbodiedSpec) !EmbodiedAllocation {
 		.time_share {
 			time_ratio = spec.active_duration_sec / spec.expected_lifespan_sec
 			rs = 1.0
-			m = spec.total_embodied_gco2e * time_ratio
+			direct_m := spec.total_embodied_gco2e * time_ratio
+			m = if spec.total_embodied_gco2e > 0.0 && spec.active_duration_sec > 0.0
+				&& (time_ratio < 1e-307 || direct_m < 1e-307) {
+				scaled_mul_div(spec.total_embodied_gco2e, spec.active_duration_sec, spec.expected_lifespan_sec)
+			} else {
+				direct_m
+			}
 		}
 		.resource_share {
 			time_ratio = 0.0
@@ -456,7 +485,14 @@ pub fn compute_embodied(spec EmbodiedSpec) !EmbodiedAllocation {
 		.time_and_resource_share {
 			time_ratio = spec.active_duration_sec / spec.expected_lifespan_sec
 			rs = spec.reserved_resource_share
-			m = spec.total_embodied_gco2e * time_ratio * rs
+			direct_m := spec.total_embodied_gco2e * time_ratio * rs
+			m = if spec.total_embodied_gco2e > 0.0 && spec.active_duration_sec > 0.0
+				&& (time_ratio < 1e-307 || direct_m < 1e-307) {
+				scaled_mul3_div(spec.total_embodied_gco2e, spec.active_duration_sec, rs,
+					spec.expected_lifespan_sec)
+			} else {
+				direct_m
+			}
 		}
 	}
 	if !math.is_finite(time_ratio) || !math.is_finite(rs) || !math.is_finite(m) {
@@ -464,8 +500,8 @@ pub fn compute_embodied(spec EmbodiedSpec) !EmbodiedAllocation {
 	}
 	tag := energy.new_tag(spec.assumptions_tag)!
 	return EmbodiedAllocation{
-		gco2e:           m
-		time_ratio:      time_ratio
+		gco2e:           if m == 0.0 { 0.0 } else { m }
+		time_ratio:      if time_ratio == 0.0 { 0.0 } else { time_ratio }
 		resource_share:  rs
 		method:          spec.method
 		assumptions_tag: tag
@@ -521,7 +557,8 @@ pub fn aggregate_intensities(samples []Intensity) !IntensityStats {
 	ref_reg := samples[0].region_tag()
 	ref_boundary := samples[0].boundary_kind
 	ref_method := samples[0].method
-	mut mom := stats.new_moments(kernels.NanPolicy.reject)!
+	mut min_sample := samples[0].gco2e_per_kwh
+	mut max_sample := samples[0].gco2e_per_kwh
 	for s in samples {
 		if !s.is_valid() {
 			return errors.new_literal(err_invalid_input, .invalid_input, 'invalid intensity sample')
@@ -532,12 +569,43 @@ pub fn aggregate_intensities(samples []Intensity) !IntensityStats {
 		if s.method != ref_method {
 			return errors.new_literal(err_method_mismatch, .invalid_input, 'intensity sample method mismatch')
 		}
-		mom.add(s.gco2e_per_kwh)!
+		if s.gco2e_per_kwh < min_sample {
+			min_sample = s.gco2e_per_kwh
+		}
+		if s.gco2e_per_kwh > max_sample {
+			max_sample = s.gco2e_per_kwh
+		}
 	}
-	mean_v := mom.mean()!
-	min_v := mom.min()!
-	max_v := mom.max()!
-	sd_v := if mom.count() >= 2 { mom.std_dev(1)! } else { 0.0 }
+	use_scale := max_sample > 1e140 || (max_sample > 0.0 && max_sample < 1e-140)
+	scale := if use_scale { max_sample } else { 1.0 }
+	mut mom := stats.new_moments(kernels.NanPolicy.reject)!
+	for s in samples {
+		v := if use_scale { s.gco2e_per_kwh / scale } else { s.gco2e_per_kwh }
+		mom.add(v) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_overflow, .limit_exceeded, 'intensity aggregation moments overflow')
+		}
+	}
+	raw_mean := mom.mean() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_overflow, .limit_exceeded, 'intensity aggregation mean overflow')
+	}
+	raw_sd := if mom.count() >= 2 {
+		mom.std_dev(1) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_overflow, .limit_exceeded, 'intensity aggregation std_dev overflow')
+		}
+	} else {
+		0.0
+	}
+	mean_v := if use_scale { raw_mean * scale } else { raw_mean }
+	min_v := min_sample
+	max_v := max_sample
+	sd_v := if use_scale { raw_sd * scale } else { raw_sd }
+	if !math.is_finite(mean_v) || !math.is_finite(min_v) || !math.is_finite(max_v)
+		|| !math.is_finite(sd_v) {
+		return errors.new_literal(err_overflow, .limit_exceeded, 'intensity aggregation non-finite statistic')
+	}
 	return IntensityStats{
 		count:                 mom.count()
 		mean_gco2e_per_kwh:    mean_v
