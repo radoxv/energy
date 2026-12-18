@@ -170,3 +170,7 @@ All notable changes to `radoxv/energy` are documented in this file.
   `ext-probe` are verified under `-gc none` with 0 leaks under GCC
   ASan/LSan/UBSan and 0 `vlint` diagnostics (dev-only `tools/drift/` bridge
   files are excluded from production LSan/vlint claims).
+
+## [Unreleased]
+
+- **CI (`v_deps`):** sync pinned dependency refs to v0.2.2 (storage), v0.4.2 (bench), v0.4.0 (inspect).
