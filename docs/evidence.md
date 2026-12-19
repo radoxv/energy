@@ -1,28 +1,13 @@
-# Evidence and Reproducibility — `radoxv/energy`
+# Evidence & Reproducibility — `radoxv/energy`
 
-`tools/drift/run-drift.sh` allocates a fresh `.drift-work/run.<UTC>.<PID>`
-directory per invocation (`umask 077`). Resolved views, event shards, contract
-mutant plans, mutation event shards, compiler version, Git revision, and exit
-code remain isolated per run.
+## Local & CI Evidence
 
-## 1. Reproducible Evidence Capture
+- `tools/drift/run-drift.sh` allocates a fresh `.drift-work/run.*` directory per invocation with resolved contract views, observation shards, toolchain metadata, commit SHA, and exit status.
+- Never mix or reuse stale shards across commits or fabricate observations.
+- Verify vendored bridge integrity via `make bridge-provenance` (`sha256sum -c tools/drift/bridges/drift_v/PROVENANCE.sha256`).
+- Run the repository verification targets (`make check` or individual `make` gates) and attach the current HEAD output to PRs and release handoffs.
 
-- Verify vendored bridge integrity before running tests:
-  `make bridge-provenance`.
-- Authenticate the DRIFT CLI binary independently and pin its SHA-256 hex digest
-  in `tools/drift/cli.sha256` before running `tools/drift/run-drift.sh`.
-- Never mix shards across runs or reuse stale `.build/events` outputs after
-  source or contract edits.
-- All property/law tests and `energy.trials` bootstrap confidence intervals use
-  explicit pinned `check.Seed` values so failures and intervals are bitwise
-  reproducible on the same toolchain.
+## Claim Integrity
 
-## 2. Pilot vs Release Gate
-
-- `bash tools/drift/run-drift.sh pilot` (or `make drift-gate`) runs the local
-  verification gate with contract mutant sensitivity.
-- `bash tools/drift/run-drift.sh release` invokes `--phase release` against
-  owner-approved contracts and fresh evidence shards.
-- Release completion claims are verified with
-  [Assertide](https://github.com/rad-ox/assertide) against HEAD CI runs,
-  published tag proof, and GitHub SLSA attestations (`action_authority: "none"`).
+- Passing checks prove only the exercised cases, fixtures, and platforms; missing evidence is a blocker, not a waiver.
+- Release closeout and scoped completion claims should be verified against current HEAD Git, CI, and DRIFT receipts (for example with [Assertide](https://github.com/rad-ox/assertide), which carries no approval authority).
