@@ -1973,16 +1973,15 @@ fn test_pareto_frontier_2d_negative_fail_closed() ! {
 	assert math.f64_bits(pt_nz.energy_uncertainty.instrumentation_rel) == u64(0)
 }
 
-fn test_pareto_report_bridge_unsorted_variable_work_merge_sizes() ! {
+fn test_pareto_report_bridge_unsorted_variable_work() ! {
 	d := energy.new_domain(1, .package, 0, false)!
 	u := bench.new_functional_unit(1, 'ops')!
 	q_pass := bench.QualityObservation{
 		checked: true
 		passed:  true
 	}
-	// Test both n=17 (1 merge pass, in_a==false copy-back) and n=33 (2 merge passes, in_a==true)
-	// with unsorted durations and varying verified_work so per-unit latencies are exact integers 1..n shuffled.
-	counts := [17, 33]
+	// Exercise singleton, integral and fractional ranks with shuffled latencies.
+	counts := [1, 16, 17, 33]
 	defer {
 		unsafe { counts.free() }
 	}

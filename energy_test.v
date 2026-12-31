@@ -4,7 +4,75 @@ import base.errors
 import math
 import observe
 import observe.meters
+import sync.stdatomic
 import time
+
+struct MeasurementStart {
+mut:
+	ready u64
+}
+
+fn exercise_meter(step u64) !u64 {
+	mut samples := []RawCounterSample{len: 129}
+	defer {
+		unsafe { samples.free() }
+	}
+	for i in 0 .. samples.len {
+		samples[i] = RawCounterSample{
+			raw_ticks:       step * u64(i)
+			mono_ns:         1 + u64(i) * 1_000_000_000
+			clock_domain_id: 1
+			quality:         .direct_calibrated
+		}
+	}
+	provider := &StubMeterProvider{
+		samples: samples
+	}
+	defer {
+		unsafe { free(provider) }
+	}
+	domain := new_domain(10, .package, 0, false)!
+	spec := CounterSpec{
+		width_bits:             16
+		max_raw:                0xffff
+		joules_per_tick:        1.0
+		wrap_policy:            .single_wrap_modulo
+		max_sample_interval_ns: 2_000_000_000
+	}
+	mut meter := new_meter(make_test_meter_cfg(domain, spec, provider))!
+	initial := meter.read()!
+	for i in 1 .. samples.len {
+		end := meter.read()!
+		sample := measure_delta(initial, end, Power{}, 0.0, .gross_no_idle_subtraction)!
+		avg := sample.gross_average_power()!
+		if sample.gross_energy.joules() != f64(step * u64(i))
+			|| math.abs(avg.watts() - f64(step)) > 1e-12 {
+			return 0
+		}
+	}
+	return initial.meter_id
+}
+
+fn concurrent_measurements(start &MeasurementStart, step u64) u64 {
+	stdatomic.add_u64(&start.ready, 1)
+	for stdatomic.load_u64(&start.ready) != 2 {
+		time.sleep(time.microsecond)
+	}
+	return exercise_meter(step) or {
+		errors.destroy_error(err)
+		0
+	}
+}
+
+fn test_concurrent_measurements_use_independent_meters() {
+	start := &MeasurementStart{}
+	a := spawn concurrent_measurements(start, 2)
+	b := spawn concurrent_measurements(start, 7)
+	id_a := a.wait()
+	id_b := b.wait()
+	unsafe { free(start) }
+	assert id_a > 0 && id_b > 0 && id_a != id_b
+}
 
 struct StubMeterProvider {
 mut:

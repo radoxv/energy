@@ -962,28 +962,29 @@ fn test_law_pareto_exact_mergesort_run_boundaries() ! {
 	}
 }
 
-fn run_sort_f64_boundary_size(n int, mut rng random.Rng) ! {
-	mut got := []f64{len: n, cap: n}
-	unsafe { got.flags.set(.noslices) }
+fn run_latency_rank_oracle(n int, mut rng random.Rng) ! {
+	mut samples := []TrialSample{len: n}
 	mut exp := []f64{len: n, cap: n}
 	unsafe { exp.flags.set(.noslices) }
 	defer {
 		unsafe {
-			got.free()
+			samples.free()
 			exp.free()
 		}
 	}
 	for i := 0; i < n; i++ {
 		r := rng.next_u64()!
-		val := if (i % 7) == 0 {
-			f64(r % 5) // frequent duplicates
-		} else {
-			f64(n - i) + f64(r % 100) * 0.01
+		duration := if i % 7 == 0 { r % 5 } else { u64(n - i) * 100 + r % 100 }
+		work := if i % 3 == 0 { max_u64 } else { u64(100) }
+		samples[i] = TrialSample{
+			duration_ns:   duration
+			verified_work: work
 		}
-		got[i] = val
-		exp[i] = val
+		exp[i] = f64(duration) / f64(work)
 	}
-	sort_f64_ascending(mut got)
+	report := EnergyReport{
+		samples: samples
+	}
 	// Independent selection sort reference
 	for i := 0; i < n; i++ {
 		mut min_pos := i
@@ -999,18 +1000,18 @@ fn run_sort_f64_boundary_size(n int, mut rng random.Rng) ! {
 		}
 	}
 	for i := 0; i < n; i++ {
-		assert math.f64_bits(got[i]) == math.f64_bits(exp[i])
+		assert math.f64_bits(latency_at_rank(&report, i)) == math.f64_bits(exp[i])
 	}
 }
 
-fn test_law_sort_f64_ascending_boundaries() ! {
+fn test_law_latency_rank_matches_sorted_oracle() ! {
 	mut rng := random.seeded(random.seed_from_u64(8282), .pcg32_v1)!
-	exact_sizes := [0, 1, 2, 15, 16, 17, 31, 32, 33, 63, 64, 65]
+	exact_sizes := [1, 2, 15, 16, 17, 31, 32, 33, 63, 64, 65]
 	defer {
 		unsafe { exact_sizes.free() }
 	}
 	for n in exact_sizes {
-		run_sort_f64_boundary_size(n, mut rng)!
+		run_latency_rank_oracle(n, mut rng)!
 	}
 }
 
