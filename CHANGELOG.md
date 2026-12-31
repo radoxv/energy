@@ -4,6 +4,8 @@ All notable changes to `radoxv/energy` are documented in this file.
 
 ## [Unreleased]
 
+- Split batch min-cost flow into private helpers for graph construction, augmentation, and schedule checks without changing results.
+
 ## 0.3.2
 
 - Compute Pareto latency quantiles without heap scratch and exercise concurrent measurements under ThreadSanitizer.
