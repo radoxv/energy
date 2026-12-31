@@ -4,6 +4,8 @@ All notable changes to `radoxv/energy` are documented in this file.
 
 ## [Unreleased]
 
+## 0.3.2
+
 - Compute Pareto latency quantiles without heap scratch and exercise concurrent measurements under ThreadSanitizer.
 
 ## 0.3.1
