@@ -4,6 +4,8 @@ All notable changes to `radoxv/energy` are documented in this file.
 
 ## [Unreleased]
 
+- Require 75% line coverage per executable library source file in Linux CI.
+
 - Split batch min-cost flow into private helpers for graph construction, augmentation, and schedule checks without changing results.
 
 ## 0.3.2
