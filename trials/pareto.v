@@ -370,99 +370,31 @@ pub fn (c ParetoConfig) validate() ! {
 	}
 }
 
-fn sort_f64_ascending(mut a []f64) {
-	n := a.len
-	if n <= 1 {
-		return
-	}
-	mut b := []f64{len: n, cap: n}
-	unsafe { b.flags.set(.noslices) }
-	defer {
-		unsafe { b.free() }
-	}
-	mut start := 0
-	for start < n {
-		rem := n - start
-		end := if rem > pareto_sort_insertion_run { start + pareto_sort_insertion_run } else { n }
-		for i := start + 1; i < end; i++ {
-			key := a[i]
-			mut j := i
-			for j > start && a[j - 1] > key {
-				a[j] = a[j - 1]
-				j--
+// Nonnegative finite f64s sort by their unsigned bit patterns. Narrow the
+// selected rank one byte at a time without modifying the report.
+fn latency_at_rank(report &EnergyReport, rank int) f64 {
+	mut prefix := u64(0)
+	mut mask := u64(0)
+	mut remaining := rank
+	for shift := 56; shift >= 0; shift -= 8 {
+		mut counts := [256]int{}
+		for i := 0; i < report.samples.len; i++ {
+			s := report.samples[i]
+			bits := math.f64_bits(f64(s.duration_ns) / f64(s.verified_work))
+			if (bits & mask) == prefix {
+				counts[int((bits >> shift) & 0xff)]++
 			}
-			a[j] = key
 		}
-		start = end
-	}
-	mut in_a := true
-	mut width := pareto_sort_insertion_run
-	for width < n {
-		mut s := 0
-		for s < n {
-			rem := n - s
-			mid := if rem > width { s + width } else { n }
-			rem2 := n - mid
-			end := if rem2 > width { mid + width } else { n }
-			mut l := s
-			mut r := mid
-			mut k := s
-			if in_a {
-				for l < mid && r < end {
-					if a[l] <= a[r] {
-						b[k] = a[l]
-						l++
-					} else {
-						b[k] = a[r]
-						r++
-					}
-					k++
-				}
-				for l < mid {
-					b[k] = a[l]
-					l++
-					k++
-				}
-				for r < end {
-					b[k] = a[r]
-					r++
-					k++
-				}
-			} else {
-				for l < mid && r < end {
-					if b[l] <= b[r] {
-						a[k] = b[l]
-						l++
-					} else {
-						a[k] = b[r]
-						r++
-					}
-					k++
-				}
-				for l < mid {
-					a[k] = b[l]
-					l++
-					k++
-				}
-				for r < end {
-					a[k] = b[r]
-					r++
-					k++
-				}
+		for digit, count in counts {
+			if remaining < count {
+				prefix |= u64(digit) << shift
+				break
 			}
-			s = end
+			remaining -= count
 		}
-		in_a = !in_a
-		if width >= n - width {
-			break
-		}
-		width += width
+		mask |= u64(0xff) << shift
 	}
-	if !in_a {
-		for i := 0; i < n; i++ {
-			a[i] = b[i]
-		}
-	}
+	return math.f64_from_bits(prefix)
 }
 
 // pareto_candidate_from_report_into extracts a zero-heap ParetoCandidate from a
@@ -597,11 +529,6 @@ pub fn pareto_candidate_from_report_into(report &EnergyReport, mut dst ParetoCan
 			lat_ns = max_v
 		}
 		.median_ns_per_unit, .p95_ns_per_unit, .p99_ns_per_unit {
-			mut lat_buf := []f64{len: n, cap: n}
-			unsafe { lat_buf.flags.set(.noslices) }
-			defer {
-				unsafe { lat_buf.free() }
-			}
 			for i := 0; i < n; i++ {
 				s := report.samples[i]
 				if s.verified_work == 0 {
@@ -630,17 +557,23 @@ pub fn pareto_candidate_from_report_into(report &EnergyReport, mut dst ParetoCan
 				if !math.is_finite(v) || v < 0.0 {
 					return errors.new_literal(err_analysis_failed, .invalid_input, 'non-finite per-unit latency')
 				}
-				lat_buf[i] = norm_zero_f64(v)
 			}
-			sort_f64_ascending(mut lat_buf)
+			if n > analysis.max_analysis_samples {
+				return errors.new_literal(err_analysis_failed, .invalid_input, 'latency quantile failed')
+			}
 			q := match latency_stat {
 				.median_ns_per_unit { 0.50 }
 				.p95_ns_per_unit { 0.95 }
 				else { 0.99 }
 			}
-			lat_ns = analysis.quantile_sorted(lat_buf, q, .linear_r7) or {
-				errors.destroy_error(err)
-				return errors.new_literal(err_analysis_failed, .invalid_input, 'latency quantile failed')
+			h := f64(n - 1) * q
+			lo := int(math.floor(h))
+			hi := int(math.ceil(h))
+			lower := latency_at_rank(report, lo)
+			lat_ns = if lo == hi {
+				lower
+			} else {
+				lower + (h - f64(lo)) * (latency_at_rank(report, hi) - lower)
 			}
 		}
 		.unset {

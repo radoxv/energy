@@ -2,6 +2,10 @@
 
 All notable changes to `radoxv/energy` are documented in this file.
 
+## [Unreleased]
+
+- Compute Pareto latency quantiles without heap scratch and exercise concurrent measurements under ThreadSanitizer.
+
 ## 0.3.1
 - Hardened numeric scale invariance, provenance fail-closed guards, and primal
   feasibility/conservation checks across all 8 modules (`energy`, `budget`,
